@@ -6,13 +6,12 @@ use crate::{
     app_log::AppLogger,
     charts::IndicatorSnapshot,
     market::ChartSnapshot,
-    theme::{GRID, LIME, PROFILE_BEARISH, PROFILE_BULLISH, TEXT},
+    theme::{GRID, PROFILE_BEARISH, PROFILE_BULLISH, TEXT},
 };
 
 use super::{FootprintCandle, FootprintLevel, timeframe_label, timeframe_options};
 
 const GOLD: Color32 = Color32::from_rgb(255, 215, 0);
-const CANDLE_BODY_ALPHA: u8 = 96;
 const DEFAULT_LEVEL_GROUP: usize = 4;
 const LEVEL_GROUP_OPTIONS: [usize; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
 
@@ -22,6 +21,7 @@ struct DisplayLevel {
     price_high: i128,
     buy_qty: u128,
     sell_qty: u128,
+    delta: i128,
     is_poc: bool,
 }
 
@@ -308,10 +308,12 @@ fn aggregate_display_levels(
             price_high,
             buy_qty: 0,
             sell_qty: 0,
+            delta: 0,
             is_poc: false,
         });
         target.buy_qty = target.buy_qty.checked_add(level.buy_qty)?;
         target.sell_qty = target.sell_qty.checked_add(level.sell_qty)?;
+        target.delta = target.delta.checked_add(level.delta)?;
         target.is_poc |= level.price == poc_price;
     }
 
@@ -362,7 +364,8 @@ fn draw_footprint(
     let grouped_tick_raw = i128::from(min_tick_raw).saturating_mul(level_group.max(1) as i128);
     let grouped_tick_size = grouped_tick_raw as f64 / price_divisor;
     let center = (time_start + time_end) * 0.5;
-    let max_cell_width = duration * 0.38;
+    let body_width = duration * 0.76;
+    let max_cell_width = body_width * 0.46;
     let max_quantity = grouped_levels
         .iter()
         .map(|level| level.buy_qty.max(level.sell_qty))
@@ -374,10 +377,6 @@ fn draw_footprint(
     let high = candle.high as f64 / price_divisor;
     let y_min = low.min(high) - row_half_height * 2.0;
     let y_max = low.max(high) + row_half_height * 2.0;
-    let body_low = candle.open.min(candle.close) as f64 / price_divisor;
-    let body_high = (candle.open.max(candle.close) as f64 / price_divisor)
-        .max(body_low + row_half_height * 0.25);
-    let body_width = duration * 0.06;
     let fit_memory_id =
         ui.make_persistent_id(egui::IdSalt::new(("footprint-auto-fit", feed_id, chart_id)));
     let fit_signature = format!(
@@ -427,49 +426,34 @@ fn draw_footprint(
             .width(1.0)
             .allow_hover(false),
         );
-        plot_ui.line(
-            Line::new(
-                format!("footprint-wick-{chart_id}"),
-                PlotPoints::from(vec![
-                    [center, low],
-                    [center, high.max(low + grouped_tick_size * 0.1)],
-                ]),
-            )
-            .color(candle_color(candle.open, candle.close))
-            .width(1.4)
-            .allow_hover(false),
-        );
-
-        let body_color = candle_color(candle.open, candle.close);
-        let body_fill = candle_body_fill_color(candle.open, candle.close);
-        plot_ui.polygon(
-            Polygon::new(
-                format!("footprint-body-{chart_id}"),
-                vec![
-                    [center - body_width * 0.5, body_low],
-                    [center + body_width * 0.5, body_low],
-                    [center + body_width * 0.5, body_high],
-                    [center - body_width * 0.5, body_high],
-                ],
-            )
-            .fill_color(body_fill)
-            .stroke(Stroke::new(1.0, body_color))
-            .allow_hover(false),
-        );
-
         let y_bounds = plot_ui.plot_bounds().range_y();
         let first_visible = grouped_levels
             .partition_point(|level| level.price_high as f64 / price_divisor < *y_bounds.start());
         let last_visible = grouped_levels
             .partition_point(|level| level.price_low as f64 / price_divisor <= *y_bounds.end());
+        let tower_left = center - body_width * 0.5;
+        let tower_right = center + body_width * 0.5;
+        let is_flat_range = high <= low;
+        let tower_low = if is_flat_range {
+            low - row_half_height * 0.25
+        } else {
+            low
+        };
+        let tower_high = if is_flat_range {
+            high + row_half_height * 0.25
+        } else {
+            high
+        };
         for (index, level) in grouped_levels[first_visible..last_visible]
             .iter()
             .enumerate()
             .map(|(index, level)| (first_visible + index, level))
         {
-            let row_low = level.price_low as f64 / price_divisor;
-            let row_high = level.price_high as f64 / price_divisor;
-            let price = (row_low + row_high) * 0.5;
+            let row_low = (level.price_low as f64 / price_divisor).max(tower_low);
+            let row_high = (level.price_high as f64 / price_divisor).min(tower_high);
+            if row_low >= row_high {
+                continue;
+            }
             if level.is_poc {
                 plot_ui.polygon(
                     Polygon::new(
@@ -488,77 +472,105 @@ fn draw_footprint(
             }
 
             if max_quantity > 0.0 {
-                let sell_width =
-                    max_cell_width * (level.sell_qty as f64 / max_quantity).clamp(0.0, 1.0);
-                let buy_width =
-                    max_cell_width * (level.buy_qty as f64 / max_quantity).clamp(0.0, 1.0);
-                if sell_width > 0.0 {
+                let (bar_quantity, bar_color) = match level.buy_qty.cmp(&level.sell_qty) {
+                    std::cmp::Ordering::Greater => (level.buy_qty, PROFILE_BULLISH),
+                    std::cmp::Ordering::Less => (level.sell_qty, PROFILE_BEARISH),
+                    std::cmp::Ordering::Equal if level.buy_qty > 0 => (level.buy_qty, GRID),
+                    std::cmp::Ordering::Equal => continue,
+                };
+                let bar_width =
+                    max_cell_width * (bar_quantity as f64 / max_quantity).clamp(0.0, 1.0);
+                let (bar_left, bar_right) = match level.buy_qty.cmp(&level.sell_qty) {
+                    std::cmp::Ordering::Greater => (center, center + bar_width),
+                    std::cmp::Ordering::Less => (center - bar_width, center),
+                    std::cmp::Ordering::Equal => {
+                        (center - bar_width * 0.5, center + bar_width * 0.5)
+                    }
+                };
+                if bar_width > 0.0 {
                     plot_ui.polygon(
                         Polygon::new(
-                            format!("footprint-sell-{chart_id}-{index}"),
+                            format!("footprint-level-{chart_id}-{index}"),
                             vec![
-                                [center - sell_width, row_low],
-                                [center, row_low],
-                                [center, row_high],
-                                [center - sell_width, row_high],
+                                [bar_left, row_low],
+                                [bar_right, row_low],
+                                [bar_right, row_high],
+                                [bar_left, row_high],
                             ],
                         )
-                        .fill_color(PROFILE_BEARISH)
-                        .stroke(Stroke::NONE)
-                        .allow_hover(false),
-                    );
-                }
-                if buy_width > 0.0 {
-                    plot_ui.polygon(
-                        Polygon::new(
-                            format!("footprint-buy-{chart_id}-{index}"),
-                            vec![
-                                [center, row_low],
-                                [center + buy_width, row_low],
-                                [center + buy_width, row_high],
-                                [center, row_high],
-                            ],
-                        )
-                        .fill_color(PROFILE_BULLISH)
+                        .fill_color(bar_color)
                         .stroke(Stroke::NONE)
                         .allow_hover(false),
                     );
                 }
             }
+        }
 
-            let sell_text_x = center - max_cell_width * 0.55;
-            let buy_text_x = center + max_cell_width * 0.55;
-            let sell_color = if level.is_poc { GOLD } else { PROFILE_BEARISH };
-            let buy_color = if level.is_poc { GOLD } else { PROFILE_BULLISH };
-            plot_ui.text(
-                Text::new(
-                    format!("footprint-sell-value-{chart_id}-{index}"),
-                    PlotPoint::new(sell_text_x, price),
-                    format_quantity(level.sell_qty, candle.quantity_scale),
+        for (name, points) in [
+            (
+                "left",
+                vec![[tower_left, tower_low], [tower_left, tower_high]],
+            ),
+            (
+                "right",
+                vec![[tower_right, tower_low], [tower_right, tower_high]],
+            ),
+            (
+                "high",
+                vec![[tower_left, tower_high], [tower_right, tower_high]],
+            ),
+            (
+                "low",
+                vec![[tower_left, tower_low], [tower_right, tower_low]],
+            ),
+            (
+                "open",
+                vec![
+                    [tower_left, candle.open as f64 / price_divisor],
+                    [center, candle.open as f64 / price_divisor],
+                ],
+            ),
+            (
+                "close",
+                vec![
+                    [center, candle.close as f64 / price_divisor],
+                    [tower_right, candle.close as f64 / price_divisor],
+                ],
+            ),
+        ] {
+            plot_ui.line(
+                Line::new(
+                    format!("footprint-tower-{chart_id}-{name}"),
+                    PlotPoints::from(points),
                 )
-                .color(sell_color)
+                .color(Color32::WHITE)
+                .width(1.5)
                 .allow_hover(false),
             );
+        }
+
+        for (index, level) in grouped_levels[first_visible..last_visible]
+            .iter()
+            .enumerate()
+            .map(|(index, level)| (first_visible + index, level))
+        {
+            let row_low = (level.price_low as f64 / price_divisor).max(tower_low);
+            let row_high = (level.price_high as f64 / price_divisor).min(tower_high);
+            if row_low >= row_high {
+                continue;
+            }
+            let price = (row_low + row_high) * 0.5;
             plot_ui.text(
                 Text::new(
-                    format!("footprint-buy-value-{chart_id}-{index}"),
-                    PlotPoint::new(buy_text_x, price),
-                    format_quantity(level.buy_qty, candle.quantity_scale),
+                    format!("footprint-delta-value-{chart_id}-{index}"),
+                    PlotPoint::new(center, price),
+                    format_signed_quantity(level.delta, candle.quantity_scale),
                 )
-                .color(buy_color)
+                .color(TEXT)
                 .allow_hover(false),
             );
         }
     });
-}
-
-fn candle_color(open: i64, close: i64) -> Color32 {
-    if close >= open { LIME } else { PROFILE_BEARISH }
-}
-
-fn candle_body_fill_color(open: i64, close: i64) -> Color32 {
-    let color = candle_color(open, close);
-    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), CANDLE_BODY_ALPHA)
 }
 
 fn format_price(value: i64, scale: u32) -> String {
@@ -612,12 +624,11 @@ fn unix_time_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        LEVEL_GROUP_OPTIONS, aggregate_display_levels, candle_body_fill_color, candle_color,
-        delta_color, format_price, format_quantity, format_signed_quantity,
+        LEVEL_GROUP_OPTIONS, aggregate_display_levels, delta_color, format_price, format_quantity,
+        format_signed_quantity,
     };
     use crate::charts::footprint::FootprintLevel;
-    use crate::theme::{LIME, PROFILE_BEARISH, PROFILE_BULLISH, TEXT};
-    use eframe::egui::Color32;
+    use crate::theme::{PROFILE_BEARISH, PROFILE_BULLISH, TEXT};
 
     #[test]
     fn formats_schema_scaled_values_without_losing_precision() {
@@ -628,6 +639,13 @@ mod tests {
         );
         assert_eq!(format_signed_quantity(-125_000_000, 8), "−1.25");
         assert_eq!(format_quantity(100_000_000, 8), "1");
+    }
+
+    #[test]
+    fn formats_level_delta_with_leading_fractional_zeros_and_zero_values() {
+        assert_eq!(format_signed_quantity(1, 8), "+0.00000001");
+        assert_eq!(format_signed_quantity(-10_000_000, 8), "−0.1");
+        assert_eq!(format_signed_quantity(0, 8), "0");
     }
 
     #[test]
@@ -644,24 +662,28 @@ mod tests {
                 price: 100,
                 buy_qty: 1,
                 sell_qty: 2,
+                delta: -1,
                 ..Default::default()
             },
             FootprintLevel {
                 price: 101,
                 buy_qty: 3,
                 sell_qty: 4,
+                delta: -1,
                 ..Default::default()
             },
             FootprintLevel {
                 price: 102,
                 buy_qty: 5,
                 sell_qty: 6,
+                delta: -1,
                 ..Default::default()
             },
             FootprintLevel {
                 price: 104,
                 buy_qty: 7,
                 sell_qty: 8,
+                delta: -1,
                 ..Default::default()
             },
         ];
@@ -670,23 +692,15 @@ mod tests {
         assert_eq!(grouped.len(), 2);
         assert_eq!((grouped[0].price_low, grouped[0].price_high), (100, 104));
         assert_eq!((grouped[0].buy_qty, grouped[0].sell_qty), (9, 12));
+        assert_eq!(grouped[0].delta, -3);
         assert!(grouped[0].is_poc);
         assert_eq!((grouped[1].buy_qty, grouped[1].sell_qty), (7, 8));
+        assert_eq!(grouped[1].delta, -1);
         assert!(!grouped[1].is_poc);
     }
 
     #[test]
-    fn footprint_sides_use_blue_and_red_while_candles_use_green_and_red() {
-        assert_eq!(candle_color(100, 101), LIME);
-        assert_eq!(candle_color(100, 99), PROFILE_BEARISH);
-        assert_eq!(
-            candle_body_fill_color(100, 101),
-            Color32::from_rgba_unmultiplied(0, 255, 0, 96)
-        );
-        assert_eq!(
-            candle_body_fill_color(100, 99),
-            Color32::from_rgba_unmultiplied(255, 0, 0, 96)
-        );
+    fn delta_colors_follow_direction() {
         assert_eq!(delta_color(1), PROFILE_BULLISH);
         assert_eq!(delta_color(-1), PROFILE_BEARISH);
         assert_eq!(delta_color(0), TEXT);
