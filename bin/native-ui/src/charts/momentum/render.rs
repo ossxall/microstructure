@@ -1,6 +1,7 @@
 use eframe::egui::{self, Color32, Vec2b};
 use egui_plot::{
-    HLine, HPlacement, Legend, Line, LineStyle, MarkerShape, Plot, PlotMemory, PlotPoints, Points,
+    Axis, HLine, HPlacement, Legend, Line, LineStyle, MarkerShape, Plot, PlotBounds, PlotMemory,
+    PlotPoints, Points,
 };
 
 use crate::{
@@ -82,7 +83,7 @@ pub fn show(
         &bars[first_visible_bar..],
         shared::timeframe_seconds(timeframe),
     );
-    let inverted_y_zoom = reverse_y_axis_zoom_drag(ui, feed_id, chart_id);
+    let inverted_axis_zoom = reverse_axis_zoom_drag(ui, feed_id, chart_id);
     let bullish = indicators
         .points
         .iter()
@@ -117,12 +118,15 @@ pub fn show(
         .allow_zoom(Vec2b::new(true, true))
         .allow_drag(Vec2b::new(true, true))
         .allow_scroll(Vec2b::new(true, true))
-        .allow_axis_zoom_drag(Vec2b::new(true, false))
+        .allow_axis_zoom_drag(false)
         .allow_boxed_zoom(false)
         .legend(Legend::default())
         .show(ui, |plot_ui| {
-            if let Some(y_bounds) = inverted_y_zoom {
-                plot_ui.set_plot_bounds_y(y_bounds);
+            if let Some((axis, bounds)) = inverted_axis_zoom {
+                match axis {
+                    Axis::X => plot_ui.set_plot_bounds_x(bounds.range_x()),
+                    Axis::Y => plot_ui.set_plot_bounds_y(bounds.range_y()),
+                }
             }
 
             plot_ui.hline(
@@ -157,11 +161,11 @@ pub fn show(
         });
 }
 
-fn reverse_y_axis_zoom_drag(
+fn reverse_axis_zoom_drag(
     ui: &mut egui::Ui,
     feed_id: u64,
     chart_id: u64,
-) -> Option<std::ops::RangeInclusive<f64>> {
+) -> Option<(Axis, PlotBounds)> {
     let plot_id = ui.make_persistent_id(egui::IdSalt::new(("momentum", feed_id, chart_id)));
     let previous_transform = PlotMemory::load(ui.ctx(), plot_id)?.transform();
     let plot_rect = *previous_transform.frame();
@@ -170,10 +174,21 @@ fn reverse_y_axis_zoom_drag(
         available_rect.min,
         egui::vec2(available_rect.width(), ui.available_height().max(120.0)),
     );
+    let x_axis_rect = egui::Rect::from_min_max(
+        egui::pos2(plot_rect.left(), plot_rect.bottom()),
+        egui::pos2(plot_rect.right(), chart_rect.bottom()),
+    );
     let y_axis_rect = egui::Rect::from_min_max(
         egui::pos2(plot_rect.right(), chart_rect.top()),
         egui::pos2(chart_rect.right(), plot_rect.bottom()),
     );
+    let x_axis_response = ui
+        .interact(
+            x_axis_rect,
+            ui.make_persistent_id(("momentum-x-axis-zoom", feed_id, chart_id)),
+            egui::Sense::drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
     let y_axis_response = ui
         .interact(
             y_axis_rect,
@@ -182,22 +197,34 @@ fn reverse_y_axis_zoom_drag(
         )
         .on_hover_cursor(egui::CursorIcon::ResizeVertical);
     let press_origin = ui.input(|input| input.pointer.press_origin())?;
-    if !y_axis_response.dragged_by(egui::PointerButton::Primary) {
-        return None;
-    }
 
-    let delta = y_axis_response.drag_delta().y;
+    let (axis, delta, center) = if x_axis_response.dragged_by(egui::PointerButton::Primary) {
+        (
+            Axis::X,
+            x_axis_response.drag_delta().x,
+            egui::pos2(press_origin.x, plot_rect.center().y),
+        )
+    } else if y_axis_response.dragged_by(egui::PointerButton::Primary) {
+        (
+            Axis::Y,
+            y_axis_response.drag_delta().y,
+            egui::pos2(plot_rect.center().x, press_origin.y),
+        )
+    } else {
+        return None;
+    };
     if delta == 0.0 {
         return None;
     }
 
     let zoom_factor = inverted_axis_zoom_factor(delta);
+    let zoom = match axis {
+        Axis::X => egui::vec2(zoom_factor, 1.0),
+        Axis::Y => egui::vec2(1.0, zoom_factor),
+    };
     let mut transform = previous_transform;
-    transform.zoom(
-        egui::vec2(1.0, zoom_factor),
-        egui::pos2(plot_rect.center().x, press_origin.y),
-    );
-    Some(transform.bounds().range_y())
+    transform.zoom(zoom, center);
+    Some((axis, *transform.bounds()))
 }
 
 fn inverted_axis_zoom_factor(delta: f32) -> f32 {
@@ -209,7 +236,7 @@ mod tests {
     use super::inverted_axis_zoom_factor;
 
     #[test]
-    fn vertical_axis_drag_zoom_direction_is_inverted() {
+    fn axis_drag_zoom_direction_is_inverted() {
         assert!(inverted_axis_zoom_factor(10.0) < 1.0);
         assert!(inverted_axis_zoom_factor(-10.0) > 1.0);
     }
