@@ -40,6 +40,22 @@ pub struct BidAskFlowCandle {
 #[derive(Clone, Debug, Default)]
 pub struct BidAskFlowData {
     pub candles: Arc<[BidAskFlowCandle]>,
+    pub patterns: Arc<[BidAskFlowPattern]>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BidAskFlowPatternKind {
+    Bullish,
+    Bearish,
+    Informational,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BidAskFlowPattern {
+    pub time: f64,
+    pub y: f64,
+    pub kind: BidAskFlowPatternKind,
+    pub names: Arc<[&'static str]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -1,9 +1,15 @@
 use eframe::egui::{self, Color32, Stroke};
-use egui_plot::{HLine, HPlacement, Line, LineStyle, Plot, PlotPoints, Polygon};
+use egui_plot::{
+    HLine, HPlacement, HoverPosition, Line, LineStyle, MarkerShape, Plot, PlotPoints, Points,
+    Polygon,
+};
 
 use crate::{
     charts::shared::{self, show_waiting},
-    charts::{BidAskFlowCandle, ChartIndicatorData, ChartKind, IndicatorSnapshot},
+    charts::{
+        BidAskFlowCandle, BidAskFlowPattern, BidAskFlowPatternKind, ChartIndicatorData, ChartKind,
+        IndicatorSnapshot,
+    },
     market::ChartSnapshot,
     theme::{GRID, LIME},
 };
@@ -84,6 +90,12 @@ pub fn show(
         .allow_drag(egui::Vec2b::new(true, true))
         .allow_scroll(egui::Vec2b::new(true, true))
         .allow_boxed_zoom(false)
+        .label_formatter(|position| match position {
+            HoverPosition::NearDataPoint { plot_name, .. } if plot_name.starts_with("Patrón ") => {
+                Some(plot_name.to_string())
+            }
+            _ => None,
+        })
         .show(ui, |plot_ui| {
             plot_ui.hline(
                 HLine::new("Cero", 0.0)
@@ -97,7 +109,30 @@ pub fn show(
             for (index, candle) in data.candles[visible].iter().enumerate() {
                 draw_candle(plot_ui, chart_id, index, candle, half_bar_width);
             }
+
+            let visible_patterns =
+                shared::visible_range(&data.patterns, &x_bounds, |pattern| pattern.time);
+            for pattern in &data.patterns[visible_patterns] {
+                draw_pattern(plot_ui, chart_id, pattern);
+            }
         });
+}
+
+fn draw_pattern(plot_ui: &mut egui_plot::PlotUi<'_>, chart_id: u64, pattern: &BidAskFlowPattern) {
+    let (label, shape, color) = match pattern.kind {
+        BidAskFlowPatternKind::Bullish => ("alcista", MarkerShape::Up, LIME),
+        BidAskFlowPatternKind::Bearish => ("bajista", MarkerShape::Down, RED),
+        BidAskFlowPatternKind::Informational => ("informativo", MarkerShape::Diamond, GRID),
+    };
+    let name = format!("Patrón {label}\n{}", pattern.names.join(", "));
+
+    plot_ui.points(
+        Points::new(name, vec![[pattern.time, pattern.y]])
+            .id((chart_id, pattern.time.to_bits(), pattern.kind))
+            .shape(shape)
+            .radius(5.0)
+            .color(color),
+    );
 }
 
 fn draw_candle(

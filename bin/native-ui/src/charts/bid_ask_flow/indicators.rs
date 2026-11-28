@@ -1,8 +1,12 @@
 use serde_json::Value;
 
 use crate::{
-    charts::{BidAskFlowCandle, BidAskFlowData},
+    charts::{BidAskFlowCandle, BidAskFlowData, BidAskFlowPattern, BidAskFlowPatternKind},
     market::BarSnapshot,
+};
+use ta_lib::{
+    Core,
+    abstract_api::{self, Group, OutputFlags},
 };
 
 pub(super) fn calculate(bars: &[BarSnapshot]) -> BidAskFlowData {
@@ -21,9 +25,122 @@ fn calculate_attributes<'a>(bars: impl IntoIterator<Item = (u64, &'a Value)>) ->
         candles.push(candle);
     }
 
+    let patterns = detect_patterns(&candles);
     BidAskFlowData {
         candles: candles.into(),
+        patterns: patterns.into(),
     }
+}
+
+fn detect_patterns(candles: &[BidAskFlowCandle]) -> Vec<BidAskFlowPattern> {
+    if candles.is_empty() {
+        return Vec::new();
+    }
+
+    let open = candles.iter().map(|candle| candle.open).collect::<Vec<_>>();
+    let high = candles.iter().map(|candle| candle.high).collect::<Vec<_>>();
+    let low = candles.iter().map(|candle| candle.low).collect::<Vec<_>>();
+    let close = candles
+        .iter()
+        .map(|candle| candle.close)
+        .collect::<Vec<_>>();
+    let core = Core::new();
+    let mut matches = (0..candles.len())
+        .map(|_| std::array::from_fn::<_, 3, _>(|_| Vec::new()))
+        .collect::<Vec<[Vec<&'static str>; 3]>>();
+
+    for function in abstract_api::funcs_in_group(Group::PatternRecognition) {
+        let Some(output_info) = function.outputs.first() else {
+            continue;
+        };
+        let flags = output_info.flags;
+        let mut output = vec![0_i32; candles.len()];
+        let call_result = {
+            let mut call = function.id.new_call(&core);
+            if call
+                .set_price_input(
+                    0,
+                    Some(&open),
+                    Some(&high),
+                    Some(&low),
+                    Some(&close),
+                    None,
+                    None,
+                )
+                .is_err()
+                || call.set_int_output(0, &mut output).is_err()
+            {
+                continue;
+            }
+            call.call(0, candles.len() - 1)
+        };
+        let Ok(range) = call_result else {
+            continue;
+        };
+
+        for (offset, value) in output.into_iter().take(range.count).enumerate() {
+            if value == 0 {
+                continue;
+            }
+
+            let index = range.beg_idx + offset;
+            let kind_index = if flags.contains(OutputFlags::PATTERN_BULL_BEAR) {
+                if value > 0 { 0 } else { 1 }
+            } else {
+                // Boolean patterns indicate presence, while color patterns use
+                // their sign for candle color rather than market direction.
+                2
+            };
+            matches[index][kind_index].push(function.name);
+        }
+    }
+
+    let min_y = candles
+        .iter()
+        .map(|candle| candle.low)
+        .fold(f64::INFINITY, f64::min);
+    let max_y = candles
+        .iter()
+        .map(|candle| candle.high)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let range = max_y - min_y;
+    let spacing = if range.is_finite() && range > 0.0 {
+        range * 0.02
+    } else {
+        max_y.abs().max(min_y.abs()).max(1.0) * 0.001
+    };
+
+    let mut patterns = Vec::new();
+    for (index, [bullish, bearish, informational]) in matches.into_iter().enumerate() {
+        let candle = candles[index];
+        let has_bearish = !bearish.is_empty();
+        if !bullish.is_empty() {
+            patterns.push(BidAskFlowPattern {
+                time: candle.time,
+                y: candle.low - spacing,
+                kind: BidAskFlowPatternKind::Bullish,
+                names: bullish.into(),
+            });
+        }
+        if !bearish.is_empty() {
+            patterns.push(BidAskFlowPattern {
+                time: candle.time,
+                y: candle.high + spacing,
+                kind: BidAskFlowPatternKind::Bearish,
+                names: bearish.into(),
+            });
+        }
+        if !informational.is_empty() {
+            patterns.push(BidAskFlowPattern {
+                time: candle.time,
+                y: candle.high + spacing * if has_bearish { 2.0 } else { 1.0 },
+                kind: BidAskFlowPatternKind::Informational,
+                names: informational.into(),
+            });
+        }
+    }
+
+    patterns
 }
 
 fn build_candle(
@@ -137,7 +254,9 @@ fn finite_or_infinity(value: f64) -> f64 {
 mod tests {
     use serde_json::json;
 
-    use super::calculate_attributes;
+    use crate::charts::{BidAskFlowCandle, BidAskFlowPatternKind};
+
+    use super::{calculate_attributes, detect_patterns};
 
     #[test]
     fn cumulative_candles_scale_and_order_raw_ticks_without_reading_prices() {
@@ -200,5 +319,30 @@ mod tests {
         assert_eq!(result.candles.len(), 2);
         assert_eq!(result.candles[1].open, 4.0);
         assert_eq!(result.candles[1].close, 2.0);
+    }
+
+    #[test]
+    fn all_talib_candlestick_recognizers_run_on_bid_ask_flow_candles() {
+        let candles = (0..32)
+            .map(|index| BidAskFlowCandle {
+                time: index as f64,
+                open: 0.0,
+                high: 0.0,
+                low: 0.0,
+                close: 0.0,
+                ask_qty: 0.0,
+                bid_qty: 0.0,
+            })
+            .collect::<Vec<_>>();
+
+        let patterns = detect_patterns(&candles);
+
+        assert!(patterns.iter().any(|pattern| {
+            pattern.kind == BidAskFlowPatternKind::Informational
+                && pattern.names.contains(&"CDLDOJI")
+        }));
+        assert!(patterns.iter().all(|pattern| {
+            pattern.time.is_finite() && pattern.y.is_finite() && !pattern.names.is_empty()
+        }));
     }
 }

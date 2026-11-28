@@ -2126,6 +2126,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "ta-lib",
  "tokio",
  "tokio-tungstenite",
 ]
@@ -3599,6 +3600,17 @@ checksum = "8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "ta-lib"
+version = "0.8.4"
+dependencies = [
+ "ta-lib-dispatch",
+]
+
+[[package]]
+name = "ta-lib-dispatch"
+version = "0.1.2"
 
 [[package]]
 name = "tempfile"
