@@ -18,6 +18,9 @@ Cada tab abre un feed aislado y mantiene su propio layout de Charts; añadir o
 cerrar un Chart actualiza las necesidades de cálculo de ese feed. El código de
 cada Chart vive en su propio módulo bajo `src/charts/`, mientras que cada pestaña
 conserva su feed, layout y snapshot. Cada Chart declara los campos que calcula.
+Cada pestaña admite hasta dos páginas de Charts, con un máximo de cuatro por
+página y ocho en total. Los controles de página están junto a «Stop Loss»; al
+añadir un quinto Chart se abre automáticamente la segunda página.
 History se pide con
 `include_raw_ticks: true`; el cliente conserva el JSON completo de History y de
 cada evento live para que los Charts puedan calcular desde cualquier atributo

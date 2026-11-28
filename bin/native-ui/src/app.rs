@@ -26,6 +26,7 @@ struct ChartTab {
     key: FeedKey,
     /// This tab's chart windows and their initial display order.
     charts: ChartLayout,
+    active_chart_page: usize,
     requested_history: u64,
     _calculation_tx: mpsc::Sender<crate::market::CalculationInput>,
     snapshot_rx: watch::Receiver<Arc<ChartSnapshot>>,
@@ -35,6 +36,10 @@ struct ChartTab {
 }
 
 type ChartLayout = Vec<Chart>;
+
+const CHARTS_PER_PAGE: usize = 4;
+const MAX_CHART_PAGES: usize = 2;
+const MAX_CHARTS: usize = CHARTS_PER_PAGE * MAX_CHART_PAGES;
 
 pub struct ChartApp {
     tabs: Vec<ChartTab>,
@@ -67,6 +72,10 @@ enum TabAction {
         feed_id: u64,
         chart_id: u64,
         timeframe_ms: u64,
+    },
+    SetChartPage {
+        feed_id: u64,
+        page: usize,
     },
     LoadMoreHistory,
     OpenStopLoss {
@@ -274,6 +283,7 @@ impl ChartApp {
             feed_id,
             key,
             charts: chart_layout,
+            active_chart_page: 0,
             requested_history,
             _calculation_tx: calculation_tx,
             snapshot_rx,
@@ -359,17 +369,44 @@ impl ChartApp {
         let Some(tab_index) = self.tabs.iter().position(|tab| tab.feed_id == feed_id) else {
             return;
         };
+        if self.tabs[tab_index].charts.len() >= MAX_CHARTS {
+            let feed = feed_label(&self.tabs[tab_index].key);
+            self.logger.warning(
+                Some(feed),
+                format!("No se puede añadir {kind:?}: máximo de {MAX_CHARTS} Charts por pestaña"),
+            );
+            return;
+        }
         let source_timeframe = self.tabs[tab_index].key.timeframe.clone();
         let chart = self.new_chart(kind, &source_timeframe);
         let feed = {
             let tab = &mut self.tabs[tab_index];
-            add_chart_to_layout(&mut tab.charts, chart);
+            if !add_chart_to_layout(&mut tab.charts, chart) {
+                return;
+            }
+            tab.active_chart_page = (tab.charts.len() - 1) / CHARTS_PER_PAGE;
             feed_label(&tab.key)
         };
         self.update_chart_requests(feed_id);
         self.logger.info(
             Some(feed),
             format!("Chart añadido a esta pestaña: {kind:?}"),
+        );
+    }
+
+    fn set_chart_page(&mut self, feed_id: u64, page: usize) {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.feed_id == feed_id) else {
+            return;
+        };
+        let page_count = chart_page_count(tab.charts.len());
+        let page = page.min(page_count - 1);
+        if tab.active_chart_page == page {
+            return;
+        }
+        tab.active_chart_page = page;
+        self.logger.info(
+            Some(feed_label(&tab.key)),
+            format!("Página de Charts cambiada a {} / {page_count}", page + 1),
         );
     }
 
@@ -398,6 +435,9 @@ impl ChartApp {
         if !remove_chart_from_layout(&mut tab.charts, chart_id) {
             return;
         }
+        tab.active_chart_page = tab
+            .active_chart_page
+            .min(chart_page_count(tab.charts.len()) - 1);
         let feed = feed_label(&tab.key);
         self.update_chart_requests(feed_id);
         self.logger.info(
@@ -706,14 +746,26 @@ impl ChartApp {
         }
 
         ui.horizontal(|ui| {
+            let can_add_chart = tab.charts.len() < MAX_CHARTS;
             ui.menu_button("Añadir Chart", |ui| {
                 for kind in ChartKind::ALL {
-                    if ui.button(kind.menu_label()).clicked() {
+                    if ui
+                        .add_enabled(can_add_chart, egui::Button::new(kind.menu_label()))
+                        .clicked()
+                    {
                         *action = Some(TabAction::AddChart {
                             feed_id: tab.feed_id,
                             kind,
                         });
                     }
+                }
+                if !can_add_chart {
+                    ui.separator();
+                    ui.label(
+                        RichText::new("Límite de 8 Charts por pestaña")
+                            .small()
+                            .color(MUTED),
+                    );
                 }
             });
             if ui.button("Cargar 50 Bars más").clicked() {
@@ -722,6 +774,41 @@ impl ChartApp {
             if ui.button("Stop Loss").clicked() {
                 *action = Some(TabAction::OpenStopLoss {
                     feed_id: tab.feed_id,
+                });
+            }
+            let page_count = chart_page_count(tab.charts.len());
+            if ui
+                .add_enabled(
+                    tab.active_chart_page > 0,
+                    egui::Button::new("‹").small(),
+                )
+                .on_hover_text("Página anterior")
+                .clicked()
+            {
+                *action = Some(TabAction::SetChartPage {
+                    feed_id: tab.feed_id,
+                    page: tab.active_chart_page - 1,
+                });
+            }
+            ui.label(
+                RichText::new(format!(
+                    "Página {} / {page_count}",
+                    tab.active_chart_page + 1
+                ))
+                .small()
+                .color(MUTED),
+            );
+            if ui
+                .add_enabled(
+                    tab.active_chart_page + 1 < page_count,
+                    egui::Button::new("›").small(),
+                )
+                .on_hover_text("Página siguiente")
+                .clicked()
+            {
+                *action = Some(TabAction::SetChartPage {
+                    feed_id: tab.feed_id,
+                    page: tab.active_chart_page + 1,
                 });
             }
             let countdown = snapshot.full_bars.last().and_then(|bar| {
@@ -806,12 +893,21 @@ impl eframe::App for ChartApp {
 
         if let (Some(tab), Some(chart_area)) = (self.tabs.get(self.active_tab), chart_area) {
             let chart_count = tab.charts.len();
+            let page_range = chart_page_range(chart_count, tab.active_chart_page);
+            let page_chart_count = page_range.len();
             let snapshot = tab.snapshot_rx.borrow().clone();
             let indicators = tab.indicator_rx.borrow().clone();
             let feed = feed_label(&tab.key);
-            for (index, chart) in tab.charts.iter().copied().enumerate() {
+            for (index, chart) in tab
+                .charts
+                .iter()
+                .copied()
+                .skip(page_range.start)
+                .take(page_chart_count)
+                .enumerate()
+            {
                 let (default_pos, default_size, min_size) =
-                    chart_window_geometry(chart_area, index, chart_count);
+                    chart_window_geometry(chart_area, index, page_chart_count);
                 let mut footprint_timeframe_change = None;
                 let closed = charts::show_window(
                     ui.ctx(),
@@ -858,6 +954,7 @@ impl eframe::App for ChartApp {
                 chart_id,
                 timeframe_ms,
             }) => self.set_footprint_timeframe(feed_id, chart_id, timeframe_ms),
+            Some(TabAction::SetChartPage { feed_id, page }) => self.set_chart_page(feed_id, page),
             Some(TabAction::LoadMoreHistory) => self.load_more_history(),
             Some(TabAction::OpenStopLoss { feed_id }) => self.open_stop_loss_dialog(feed_id),
             None => {}
@@ -929,8 +1026,23 @@ fn format_market_price(price: f64) -> String {
     formatted
 }
 
-fn add_chart_to_layout(chart_layout: &mut ChartLayout, chart: Chart) {
+fn add_chart_to_layout(chart_layout: &mut ChartLayout, chart: Chart) -> bool {
+    if chart_layout.len() >= MAX_CHARTS {
+        return false;
+    }
     chart_layout.push(chart);
+    true
+}
+
+fn chart_page_count(chart_count: usize) -> usize {
+    chart_count
+        .div_ceil(CHARTS_PER_PAGE)
+        .clamp(1, MAX_CHART_PAGES)
+}
+
+fn chart_page_range(chart_count: usize, page: usize) -> std::ops::Range<usize> {
+    let start = (page.min(MAX_CHART_PAGES - 1) * CHARTS_PER_PAGE).min(chart_count);
+    start..chart_count.min(start + CHARTS_PER_PAGE)
 }
 
 fn remove_chart_from_layout(chart_layout: &mut ChartLayout, chart_id: u64) -> bool {
@@ -970,8 +1082,9 @@ mod tests {
     use crate::charts::{Chart, ChartKind};
 
     use super::{
-        ChartLayout, add_chart_to_layout, bar_close_countdown_seconds, calculate_stop_loss_price,
-        chart_window_geometry, format_countdown, format_market_price, remove_chart_from_layout,
+        ChartLayout, MAX_CHART_PAGES, MAX_CHARTS, add_chart_to_layout, bar_close_countdown_seconds,
+        calculate_stop_loss_price, chart_page_count, chart_page_range, chart_window_geometry,
+        format_countdown, format_market_price, remove_chart_from_layout,
     };
     use eframe::egui::{Rect, pos2};
 
@@ -1016,7 +1129,10 @@ mod tests {
         let mut first_tab_charts = layout(&[1, 2]);
         let second_tab_charts = layout(&[3, 4]);
 
-        add_chart_to_layout(&mut first_tab_charts, Chart::new(5, ChartKind::Main));
+        assert!(add_chart_to_layout(
+            &mut first_tab_charts,
+            Chart::new(5, ChartKind::Main)
+        ));
         assert!(remove_chart_from_layout(&mut first_tab_charts, 1));
 
         assert_eq!(ids(&first_tab_charts), [2, 5]);
@@ -1029,6 +1145,34 @@ mod tests {
 
         assert!(!remove_chart_from_layout(&mut charts, 1));
         assert_eq!(ids(&charts), [1]);
+    }
+
+    #[test]
+    fn chart_pages_hold_four_charts_and_stop_at_two_pages() {
+        assert_eq!(chart_page_count(0), 1);
+        assert_eq!(chart_page_count(4), 1);
+        assert_eq!(chart_page_count(5), 2);
+        assert_eq!(chart_page_count(8), 2);
+
+        assert_eq!(chart_page_range(5, 0), 0..4);
+        assert_eq!(chart_page_range(5, 1), 4..5);
+        assert_eq!(chart_page_range(8, 1), 4..8);
+    }
+
+    #[test]
+    fn a_tab_cannot_add_more_than_eight_charts() {
+        let mut charts = layout(&[1, 2, 3, 4, 5, 6, 7]);
+
+        assert!(add_chart_to_layout(
+            &mut charts,
+            Chart::new(8, ChartKind::Main)
+        ));
+        assert!(!add_chart_to_layout(
+            &mut charts,
+            Chart::new(9, ChartKind::Main)
+        ));
+        assert_eq!(charts.len(), MAX_CHARTS);
+        assert_eq!(chart_page_count(charts.len()), MAX_CHART_PAGES);
     }
 
     #[test]
