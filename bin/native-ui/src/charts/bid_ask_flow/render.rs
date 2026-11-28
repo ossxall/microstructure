@@ -12,13 +12,6 @@ const RED: Color32 = Color32::from_rgb(255, 0, 0);
 const INITIAL_VISIBLE_BARS: usize = 200;
 const BAR_WIDTH_RATIO: f64 = 0.62;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum CandleStyle {
-    #[default]
-    Candles,
-    Ohlc,
-}
-
 pub fn show(
     ui: &mut egui::Ui,
     chart_id: u64,
@@ -39,28 +32,9 @@ pub fn show(
         return;
     };
 
-    let style_id =
-        ui.make_persistent_id(egui::IdSalt::new(("bid-ask-flow-style", feed_id, chart_id)));
-    let mut style = ui
-        .ctx()
-        .data(|data| data.get_temp::<CandleStyle>(style_id))
-        .unwrap_or_default();
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("ASK").color(LIME).small());
         ui.label(egui::RichText::new("BID").color(RED).small());
-        ui.separator();
-        if ui
-            .selectable_label(style == CandleStyle::Candles, "Velas")
-            .clicked()
-        {
-            style = CandleStyle::Candles;
-        }
-        if ui
-            .selectable_label(style == CandleStyle::Ohlc, "OHLC")
-            .clicked()
-        {
-            style = CandleStyle::Ohlc;
-        }
         ui.separator();
         if let Some(candle) = data.candles.last() {
             let color = candle_color(candle);
@@ -85,7 +59,6 @@ pub fn show(
             ui.label(egui::RichText::new("Sin ticks válidos").color(GRID).small());
         }
     });
-    ui.ctx().data_mut(|data| data.insert_temp(style_id, style));
 
     let first_visible_bar = bars.len().saturating_sub(INITIAL_VISIBLE_BARS);
     let (x_min, x_max) = shared::x_bounds(
@@ -122,7 +95,7 @@ pub fn show(
             let x_bounds = plot_ui.plot_bounds().range_x();
             let visible = shared::visible_range(&data.candles, &x_bounds, |candle| candle.time);
             for (index, candle) in data.candles[visible].iter().enumerate() {
-                draw_candle(plot_ui, chart_id, index, candle, half_bar_width, style);
+                draw_candle(plot_ui, chart_id, index, candle, half_bar_width);
             }
         });
 }
@@ -133,7 +106,6 @@ fn draw_candle(
     index: usize,
     candle: &BidAskFlowCandle,
     half_bar_width: f64,
-    style: CandleStyle,
 ) {
     let color = candle_color(candle);
     plot_ui.line(
@@ -145,34 +117,6 @@ fn draw_candle(
         .width(1.5)
         .allow_hover(false),
     );
-
-    if style == CandleStyle::Ohlc {
-        plot_ui.line(
-            Line::new(
-                format!("bid-ask-flow-open-{chart_id}-{index}"),
-                PlotPoints::from(vec![
-                    [candle.time - half_bar_width, candle.open],
-                    [candle.time, candle.open],
-                ]),
-            )
-            .color(color)
-            .width(1.5)
-            .allow_hover(false),
-        );
-        plot_ui.line(
-            Line::new(
-                format!("bid-ask-flow-close-{chart_id}-{index}"),
-                PlotPoints::from(vec![
-                    [candle.time, candle.close],
-                    [candle.time + half_bar_width, candle.close],
-                ]),
-            )
-            .color(color)
-            .width(1.5)
-            .allow_hover(false),
-        );
-        return;
-    }
 
     if candle.close == candle.open {
         plot_ui.line(
