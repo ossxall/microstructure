@@ -410,6 +410,35 @@ impl ChartApp {
         );
     }
 
+    fn chart_page_keyboard_action(&self, ctx: &egui::Context) -> Option<TabAction> {
+        if ctx.egui_wants_keyboard_input() {
+            return None;
+        }
+
+        let tab = self.tabs.get(self.active_tab)?;
+        let page_count = chart_page_count(tab.charts.len());
+        let page = tab.active_chart_page;
+        let feed_id = tab.feed_id;
+
+        ctx.input_mut(|input| {
+            if page > 0 && input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
+                Some(TabAction::SetChartPage {
+                    feed_id,
+                    page: page - 1,
+                })
+            } else if page + 1 < page_count
+                && input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
+            {
+                Some(TabAction::SetChartPage {
+                    feed_id,
+                    page: page + 1,
+                })
+            } else {
+                None
+            }
+        })
+    }
+
     fn load_more_history(&mut self) {
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
@@ -862,7 +891,7 @@ impl ChartApp {
 
 impl eframe::App for ChartApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let mut action = None;
+        let mut action = self.chart_page_keyboard_action(ui.ctx());
         let mut chart_area = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BACKGROUND).inner_margin(14.0))
