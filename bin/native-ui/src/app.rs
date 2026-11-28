@@ -48,6 +48,9 @@ pub struct ChartApp {
     logs_open: bool,
     info_bar_visible: bool,
     chart_layout_revision: u64,
+    stop_loss_open: bool,
+    stop_loss_percent: u32,
+    stop_loss_copied_price: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -66,6 +69,9 @@ enum TabAction {
         timeframe_ms: u64,
     },
     LoadMoreHistory,
+    OpenStopLoss {
+        feed_id: u64,
+    },
 }
 
 impl ChartApp {
@@ -87,6 +93,9 @@ impl ChartApp {
             logs_open: false,
             info_bar_visible: false,
             chart_layout_revision: 0,
+            stop_loss_open: false,
+            stop_loss_percent: 1,
+            stop_loss_copied_price: None,
         }
     }
 
@@ -483,6 +492,131 @@ impl ChartApp {
         logger.set_dialog_open(self.logs_open);
     }
 
+    fn open_stop_loss_dialog(&mut self, feed_id: u64) {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.feed_id == feed_id) else {
+            return;
+        };
+
+        self.stop_loss_open = true;
+        self.stop_loss_copied_price = None;
+        self.logger
+            .info(Some(feed_label(&tab.key)), "Diálogo de Stop Loss abierto");
+    }
+
+    fn show_stop_loss_dialog(&mut self, ctx: &egui::Context) {
+        if !self.stop_loss_open {
+            return;
+        }
+
+        let active_feed = self.tabs.get(self.active_tab).map(|tab| {
+            let snapshot = tab.snapshot_rx.borrow().clone();
+            let live_price = snapshot
+                .full_bars
+                .last()
+                .filter(|bar| !bar.is_final)
+                .map(|bar| bar.candle.close)
+                .filter(|price| price.is_finite() && *price > 0.0);
+            (
+                feed_label(&tab.key),
+                tab.key.symbol.clone(),
+                tab.key.timeframe.clone(),
+                live_price,
+            )
+        });
+        let mut copied_price = None;
+        let mut close_dialog = false;
+        let stop_loss_percent = &mut self.stop_loss_percent;
+        let previous_copied_price = self.stop_loss_copied_price.clone();
+
+        let response =
+            egui::Modal::new(egui::Id::unique("native-ui-stop-loss-dialog")).show(ctx, |ui| {
+                ui.set_min_width(340.0);
+                ui.heading(RichText::new("Calculadora de Stop Loss").color(TEXT));
+                ui.add_space(8.0);
+
+                if let Some((_, symbol, timeframe, Some(current_price))) = &active_feed {
+                    ui.label(
+                        RichText::new(format!("{symbol} · {timeframe} · Bar live")).color(MUTED),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Precio actual").color(MUTED));
+                        ui.label(
+                            RichText::new(format_market_price(*current_price))
+                                .monospace()
+                                .strong()
+                                .color(TEXT),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Distancia Stop Loss").color(MUTED));
+                        ui.add(
+                            egui::DragValue::new(stop_loss_percent)
+                                .range(0..=100)
+                                .suffix(" %"),
+                        );
+                    });
+
+                    if let Some(stop_price) =
+                        calculate_stop_loss_price(*current_price, *stop_loss_percent)
+                    {
+                        let formatted_price = format_market_price(stop_price);
+                        ui.separator();
+                        ui.label(RichText::new("Precio Stop Loss (long)").color(MUTED));
+                        ui.label(
+                            RichText::new(&formatted_price)
+                                .size(24.0)
+                                .monospace()
+                                .strong()
+                                .color(Color32::RED),
+                        );
+                        ui.label(
+                            RichText::new("Calculado por debajo del precio actual.")
+                                .small()
+                                .color(MUTED),
+                        );
+                        if ui.button("Copiar resultado").clicked() {
+                            copied_price = Some(formatted_price.clone());
+                        }
+                        if previous_copied_price.as_deref() == Some(formatted_price.as_str()) {
+                            ui.label(
+                                RichText::new("Precio copiado al portapapeles")
+                                    .small()
+                                    .color(LIME),
+                            );
+                        }
+                    }
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "No hay una Bar live disponible para calcular el precio actual.",
+                        )
+                        .color(MUTED),
+                    );
+                }
+
+                ui.add_space(12.0);
+                if ui.button("Cerrar").clicked() {
+                    close_dialog = true;
+                }
+            });
+
+        if let Some(price) = copied_price {
+            ctx.copy_text(price.clone());
+            self.stop_loss_copied_price = Some(price.clone());
+            if let Some((feed, _, _, _)) = active_feed {
+                self.logger.info(
+                    Some(feed),
+                    format!("Precio Stop Loss {price} copiado al portapapeles"),
+                );
+            }
+        }
+
+        if close_dialog || response.should_close() {
+            self.stop_loss_open = false;
+        }
+    }
+
     fn show_tab_content(
         ui: &mut egui::Ui,
         tab: &ChartTab,
@@ -584,6 +718,11 @@ impl ChartApp {
             });
             if ui.button("Cargar 50 Bars más").clicked() {
                 *action = Some(TabAction::LoadMoreHistory);
+            }
+            if ui.button("Stop Loss").clicked() {
+                *action = Some(TabAction::OpenStopLoss {
+                    feed_id: tab.feed_id,
+                });
             }
             let countdown = snapshot.full_bars.last().and_then(|bar| {
                 bar_close_countdown_seconds(
@@ -720,8 +859,10 @@ impl eframe::App for ChartApp {
                 timeframe_ms,
             }) => self.set_footprint_timeframe(feed_id, chart_id, timeframe_ms),
             Some(TabAction::LoadMoreHistory) => self.load_more_history(),
+            Some(TabAction::OpenStopLoss { feed_id }) => self.open_stop_loss_dialog(feed_id),
             None => {}
         }
+        self.show_stop_loss_dialog(ui.ctx());
     }
 }
 
@@ -767,6 +908,27 @@ fn format_countdown(seconds: u64) -> String {
     }
 }
 
+fn calculate_stop_loss_price(current_price: f64, percentage: u32) -> Option<f64> {
+    if !current_price.is_finite() || current_price <= 0.0 || percentage > 100 {
+        return None;
+    }
+
+    Some(current_price * (1.0 - f64::from(percentage) / 100.0))
+}
+
+fn format_market_price(price: f64) -> String {
+    let mut formatted = format!("{price:.10}");
+    if formatted.contains('.') {
+        while formatted.ends_with('0') {
+            formatted.pop();
+        }
+        if formatted.ends_with('.') {
+            formatted.pop();
+        }
+    }
+    formatted
+}
+
 fn add_chart_to_layout(chart_layout: &mut ChartLayout, chart: Chart) {
     chart_layout.push(chart);
 }
@@ -808,8 +970,8 @@ mod tests {
     use crate::charts::{Chart, ChartKind};
 
     use super::{
-        ChartLayout, add_chart_to_layout, bar_close_countdown_seconds, chart_window_geometry,
-        format_countdown, remove_chart_from_layout,
+        ChartLayout, add_chart_to_layout, bar_close_countdown_seconds, calculate_stop_loss_price,
+        chart_window_geometry, format_countdown, format_market_price, remove_chart_from_layout,
     };
     use eframe::egui::{Rect, pos2};
 
@@ -889,5 +1051,26 @@ mod tests {
     fn countdown_formats_minutes_and_hours() {
         assert_eq!(format_countdown(65), "01:05");
         assert_eq!(format_countdown(3_661), "01:01:01");
+    }
+
+    #[test]
+    fn stop_loss_price_uses_a_percentage_below_the_live_price() {
+        assert_eq!(calculate_stop_loss_price(100.0, 5), Some(95.0));
+        assert_eq!(calculate_stop_loss_price(100.0, 0), Some(100.0));
+        assert_eq!(calculate_stop_loss_price(100.0, 100), Some(0.0));
+    }
+
+    #[test]
+    fn stop_loss_price_rejects_invalid_prices_and_percentages() {
+        assert_eq!(calculate_stop_loss_price(0.0, 5), None);
+        assert_eq!(calculate_stop_loss_price(f64::NAN, 5), None);
+        assert_eq!(calculate_stop_loss_price(100.0, 101), None);
+    }
+
+    #[test]
+    fn market_price_format_trims_unused_decimal_zeros() {
+        assert_eq!(format_market_price(123.45), "123.45");
+        assert_eq!(format_market_price(123.0), "123");
+        assert_eq!(format_market_price(0.00001234), "0.00001234");
     }
 }
