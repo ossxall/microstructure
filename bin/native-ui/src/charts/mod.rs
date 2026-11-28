@@ -123,8 +123,13 @@ impl ChartKind {
         Self::Footprint,
     ];
 
-    /// Keep the new chart opt-in so opening a tab does not add another window.
-    pub const DEFAULT: [Self; 3] = [Self::Main, Self::Momentum, Self::BidAskFlow];
+    /// Charts opened by default for every new feed tab.
+    pub const DEFAULT: [Self; 4] = [
+        Self::Main,
+        Self::Momentum,
+        Self::BidAskFlow,
+        Self::Footprint,
+    ];
 
     pub const fn title(self) -> &'static str {
         match self {
@@ -314,6 +319,19 @@ pub fn show_window(
 mod tests {
     use super::ChartKind;
     use crate::market::BarFields;
+
+    #[test]
+    fn footprint_is_the_fourth_default_chart() {
+        assert_eq!(
+            ChartKind::DEFAULT,
+            [
+                ChartKind::Main,
+                ChartKind::Momentum,
+                ChartKind::BidAskFlow,
+                ChartKind::Footprint,
+            ]
+        );
+    }
 
     #[test]
     fn main_chart_requests_price_and_volume_for_ohlcv() {
