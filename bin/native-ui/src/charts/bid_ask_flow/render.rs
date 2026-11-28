@@ -1,7 +1,7 @@
 use eframe::egui::{self, Color32, Stroke};
 use egui_plot::{
-    HLine, HPlacement, HoverPosition, Line, LineStyle, MarkerShape, Plot, PlotPoints, Points,
-    Polygon,
+    HLine, HPlacement, HoverPosition, Line, LineStyle, MarkerShape, Plot, PlotMemory, PlotPoints,
+    Points, Polygon,
 };
 
 use crate::{
@@ -72,6 +72,7 @@ pub fn show(
         shared::timeframe_seconds(timeframe),
     );
     let half_bar_width = shared::timeframe_seconds(timeframe) * BAR_WIDTH_RATIO * 0.5;
+    let inverted_y_zoom = reverse_y_axis_zoom_drag(ui, feed_id, chart_id);
 
     Plot::new(("bid-ask-flow", feed_id, chart_id))
         .height(ui.available_height().max(120.0))
@@ -89,6 +90,7 @@ pub fn show(
         .allow_zoom(egui::Vec2b::new(true, true))
         .allow_drag(egui::Vec2b::new(true, true))
         .allow_scroll(egui::Vec2b::new(true, true))
+        .allow_axis_zoom_drag(egui::Vec2b::new(true, false))
         .allow_boxed_zoom(false)
         .label_formatter(|position| match position {
             HoverPosition::NearDataPoint { plot_name, .. } if plot_name.starts_with("Patrón ") => {
@@ -97,6 +99,10 @@ pub fn show(
             _ => None,
         })
         .show(ui, |plot_ui| {
+            if let Some(y_bounds) = inverted_y_zoom {
+                plot_ui.set_plot_bounds_y(y_bounds);
+            }
+
             plot_ui.hline(
                 HLine::new("Cero", 0.0)
                     .color(GRID)
@@ -116,6 +122,53 @@ pub fn show(
                 draw_pattern(plot_ui, chart_id, pattern);
             }
         });
+}
+
+fn reverse_y_axis_zoom_drag(
+    ui: &mut egui::Ui,
+    feed_id: u64,
+    chart_id: u64,
+) -> Option<std::ops::RangeInclusive<f64>> {
+    let plot_id = ui.make_persistent_id(egui::IdSalt::new(("bid-ask-flow", feed_id, chart_id)));
+    let previous_transform = PlotMemory::load(ui.ctx(), plot_id)?.transform();
+    let plot_rect = *previous_transform.frame();
+    let available_rect = ui.available_rect_before_wrap();
+    let chart_rect = egui::Rect::from_min_size(
+        available_rect.min,
+        egui::vec2(available_rect.width(), ui.available_height().max(120.0)),
+    );
+    let y_axis_rect = egui::Rect::from_min_max(
+        egui::pos2(plot_rect.right(), chart_rect.top()),
+        egui::pos2(chart_rect.right(), plot_rect.bottom()),
+    );
+    let y_axis_response = ui
+        .interact(
+            y_axis_rect,
+            ui.make_persistent_id(("bid-ask-flow-price-axis-zoom", feed_id, chart_id)),
+            egui::Sense::drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::ResizeVertical);
+    let press_origin = ui.input(|input| input.pointer.press_origin())?;
+    if !y_axis_response.dragged_by(egui::PointerButton::Primary) {
+        return None;
+    }
+
+    let delta = y_axis_response.drag_delta().y;
+    if delta == 0.0 {
+        return None;
+    }
+
+    let zoom_factor = inverted_axis_zoom_factor(delta);
+    let mut transform = previous_transform;
+    transform.zoom(
+        egui::vec2(1.0, zoom_factor),
+        egui::pos2(plot_rect.center().x, press_origin.y),
+    );
+    Some(transform.bounds().range_y())
+}
+
+fn inverted_axis_zoom_factor(delta: f32) -> f32 {
+    1.0 + (-0.02 * delta).clamp(-1.0, 1.0)
 }
 
 fn draw_pattern(plot_ui: &mut egui_plot::PlotUi<'_>, chart_id: u64, pattern: &BidAskFlowPattern) {
@@ -235,7 +288,13 @@ fn format_quantity(value: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_quantity;
+    use super::{format_quantity, inverted_axis_zoom_factor};
+
+    #[test]
+    fn vertical_axis_drag_zoom_direction_is_inverted() {
+        assert!(inverted_axis_zoom_factor(10.0) < 1.0);
+        assert!(inverted_axis_zoom_factor(-10.0) > 1.0);
+    }
 
     #[test]
     fn quantity_format_keeps_precision_and_groups_large_values() {
