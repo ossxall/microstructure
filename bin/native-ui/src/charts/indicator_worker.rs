@@ -48,6 +48,7 @@ pub fn spawn_indicator_worker(config: IndicatorWorkerConfig) -> thread::JoinHand
         .name(format!("chart-indicators-{feed_id}"))
         .spawn(move || {
             let mut momentum_error_active = false;
+            let mut adx_error_active = false;
             let mut footprint_errors = std::collections::HashMap::<u64, String>::new();
             while update_rx.recv().is_ok() {
                 // Skip intermediate work; both watch receivers retain the
@@ -128,6 +129,20 @@ pub fn spawn_indicator_worker(config: IndicatorWorkerConfig) -> thread::JoinHand
                         momentum_error_active = false;
                     }
                 }
+                if let Some(ChartIndicatorData::Adx(data)) = charts.get(&ChartKind::Adx) {
+                    if let Some(error) = &data.error {
+                        if !adx_error_active {
+                            logger.warning(
+                                Some(feed.clone()),
+                                format!("No se pudo calcular ADX: {error}"),
+                            );
+                            adx_error_active = true;
+                        }
+                    } else if adx_error_active {
+                        logger.info(Some(feed.clone()), "El cálculo de ADX se recuperó");
+                        adx_error_active = false;
+                    }
+                }
                 indicator_tx.send_replace(Arc::new(IndicatorSnapshot {
                     source_generation: snapshot.generation,
                     charts,
@@ -172,8 +187,9 @@ mod tests {
         let (plan_tx, plan_rx) = watch::channel(Arc::<[Chart]>::from([
             Chart::new(1, ChartKind::Main),
             Chart::new(2, ChartKind::Momentum),
-            Chart::new(3, ChartKind::BidAskFlow),
-            Chart::new_for_source(4, ChartKind::Footprint, "1m"),
+            Chart::new(3, ChartKind::Adx),
+            Chart::new(4, ChartKind::BidAskFlow),
+            Chart::new_for_source(5, ChartKind::Footprint, "1m"),
         ]));
         let (signal_tx, signal_rx) = mpsc::sync_channel(1);
         let (indicator_tx, indicator_rx) = watch::channel(Arc::new(IndicatorSnapshot::default()));
@@ -209,9 +225,13 @@ mod tests {
             Some(ChartIndicatorData::Momentum(_))
         ));
         assert!(matches!(
+            result.charts.get(&ChartKind::Adx),
+            Some(ChartIndicatorData::Adx(_))
+        ));
+        assert!(matches!(
             result.charts.get(&ChartKind::BidAskFlow),
             Some(ChartIndicatorData::BidAskFlow(_))
         ));
-        assert!(result.footprints.contains_key(&4));
+        assert!(result.footprints.contains_key(&5));
     }
 }

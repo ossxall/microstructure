@@ -1,3 +1,4 @@
+pub mod adx;
 pub mod bid_ask_flow;
 pub mod footprint;
 mod indicator_worker;
@@ -73,6 +74,20 @@ pub struct MomentumIndicatorData {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdxPoint {
+    pub time: f64,
+    pub adx: Option<f64>,
+    pub plus_di: Option<f64>,
+    pub minus_di: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct AdxIndicatorData {
+    pub points: Arc<[AdxPoint]>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DeltaProfileLevel {
     pub price: f64,
     pub buy_volume: f64,
@@ -94,6 +109,7 @@ impl Default for MainIndicatorData {
 pub enum ChartIndicatorData {
     Main(MainIndicatorData),
     Momentum(MomentumIndicatorData),
+    Adx(AdxIndicatorData),
     BidAskFlow(BidAskFlowData),
 }
 
@@ -110,31 +126,35 @@ pub struct IndicatorSnapshot {
 pub enum ChartKind {
     Main,
     Momentum,
+    Adx,
     BidAskFlow,
     Footprint,
 }
 
 impl ChartKind {
     /// The chart catalog is shared by every feed tab.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Main,
         Self::Momentum,
         Self::BidAskFlow,
         Self::Footprint,
+        Self::Adx,
     ];
 
     /// Charts opened by default for every new feed tab.
-    pub const DEFAULT: [Self; 4] = [
+    pub const DEFAULT: [Self; 5] = [
         Self::Main,
         Self::Momentum,
         Self::BidAskFlow,
         Self::Footprint,
+        Self::Adx,
     ];
 
     pub const fn title(self) -> &'static str {
         match self {
             Self::Main => main::TITLE,
             Self::Momentum => momentum::TITLE,
+            Self::Adx => adx::TITLE,
             Self::BidAskFlow => bid_ask_flow::TITLE,
             Self::Footprint => footprint::TITLE,
         }
@@ -144,6 +164,7 @@ impl ChartKind {
         match self {
             Self::Main => main::MENU_LABEL,
             Self::Momentum => momentum::MENU_LABEL,
+            Self::Adx => adx::MENU_LABEL,
             Self::BidAskFlow => bid_ask_flow::MENU_LABEL,
             Self::Footprint => footprint::MENU_LABEL,
         }
@@ -153,6 +174,7 @@ impl ChartKind {
         match self {
             Self::Main => main::data_request(history_limit),
             Self::Momentum => momentum::data_request(history_limit),
+            Self::Adx => adx::data_request(history_limit),
             Self::BidAskFlow => bid_ask_flow::data_request(history_limit),
             Self::Footprint => ChartDataRequest {
                 history_limit: history_limit.max(1),
@@ -179,6 +201,7 @@ impl ChartKind {
             Self::Momentum => Some(ChartIndicatorData::Momentum(
                 momentum::calculate_indicators(snapshot),
             )),
+            Self::Adx => Some(ChartIndicatorData::Adx(adx::calculate_indicators(snapshot))),
             Self::BidAskFlow => Some(ChartIndicatorData::BidAskFlow(
                 bid_ask_flow::calculate_indicators(snapshot),
             )),
@@ -206,6 +229,9 @@ impl ChartKind {
             Self::Momentum => {
                 momentum::show(ui, chart_id, feed_id, feed, timeframe, snapshot, indicators)
             }
+            Self::Adx => adx::show(
+                ui, chart_id, feed_id, feed, timeframe, snapshot, indicators, logger,
+            ),
             Self::BidAskFlow => {
                 bid_ask_flow::show(ui, chart_id, feed_id, timeframe, snapshot, indicators)
             }
@@ -321,7 +347,7 @@ mod tests {
     use crate::market::BarFields;
 
     #[test]
-    fn footprint_is_the_fourth_default_chart() {
+    fn adx_is_on_the_second_default_chart_page() {
         assert_eq!(
             ChartKind::DEFAULT,
             [
@@ -329,6 +355,7 @@ mod tests {
                 ChartKind::Momentum,
                 ChartKind::BidAskFlow,
                 ChartKind::Footprint,
+                ChartKind::Adx,
             ]
         );
     }
@@ -357,6 +384,15 @@ mod tests {
         assert_eq!(request.history_limit, 31);
         assert!(request.live);
         assert!(request.fields.complete_bar);
+    }
+
+    #[test]
+    fn adx_chart_requests_enough_complete_bars_for_warmup() {
+        let request = ChartKind::Adx.data_request(10);
+
+        assert_eq!(request.history_limit, 100);
+        assert!(request.live);
+        assert!(request.fields.price);
     }
 
     #[test]
