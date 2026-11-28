@@ -1,6 +1,7 @@
 use eframe::egui::{self, Color32, Vec2b};
 use egui_plot::{
-    Axis, HLine, HPlacement, Legend, Line, LineStyle, Plot, PlotBounds, PlotMemory, PlotPoints,
+    Axis, HLine, HPlacement, Legend, Line, LineStyle, MarkerShape, Plot, PlotBounds, PlotMemory,
+    PlotPoints, Points,
 };
 
 use crate::{
@@ -15,6 +16,7 @@ use super::PERIOD;
 
 const ADX_COLOR: Color32 = Color32::from_rgb(147, 112, 219);
 const MINUS_DI_COLOR: Color32 = Color32::from_rgb(255, 0, 0);
+const REVERSAL_COLOR: Color32 = Color32::from_rgb(255, 215, 0);
 const INITIAL_VISIBLE_BARS: usize = 200;
 const ADX_FIRST_BAR: usize = (2 * PERIOD - 1) as usize;
 const WEAK_TREND_LEVEL: f64 = 20.0;
@@ -114,6 +116,12 @@ pub fn show(
                 .map(|value| [point.time, value])
         })
         .collect::<Vec<_>>();
+    let downward_reversals = data
+        .points
+        .iter()
+        .filter(|point| point.downward_reversal)
+        .filter_map(|point| point.adx.map(|adx| [point.time, adx]))
+        .collect::<Vec<_>>();
 
     Plot::new(("adx", feed_id, chart_id))
         .height(ui.available_height().max(120.0))
@@ -165,6 +173,14 @@ pub fn show(
             }
             if settings.show_minus_di {
                 add_line(plot_ui, "-DI 14", minus_di, MINUS_DI_COLOR);
+            }
+            if !downward_reversals.is_empty() {
+                plot_ui.points(
+                    Points::new("Reversal bajista ADX", PlotPoints::from(downward_reversals))
+                        .shape(MarkerShape::Down)
+                        .radius(5.0)
+                        .color(REVERSAL_COLOR),
+                );
             }
         });
 }

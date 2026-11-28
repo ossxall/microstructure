@@ -44,6 +44,7 @@ fn calculate_samples(samples: &[(f64, f64, f64, f64)]) -> Result<Vec<AdxPoint>, 
             adx: None,
             plus_di: None,
             minus_di: None,
+            downward_reversal: false,
         })
         .collect::<Vec<_>>();
 
@@ -117,7 +118,23 @@ fn calculate_samples(samples: &[(f64, f64, f64, f64)]) -> Result<Vec<AdxPoint>, 
         }
     }
 
+    mark_adx_downward_reversals(&mut points);
     Ok(points)
+}
+
+fn mark_adx_downward_reversals(points: &mut [AdxPoint]) {
+    for index in 2..points.len() {
+        let (Some(before_peak), Some(peak), Some(after_peak)) = (
+            points[index - 2].adx,
+            points[index - 1].adx,
+            points[index].adx,
+        ) else {
+            continue;
+        };
+        if before_peak <= peak && after_peak < peak {
+            points[index - 1].downward_reversal = true;
+        }
+    }
 }
 
 fn directional_movement(
@@ -154,7 +171,7 @@ fn is_ta_zero(value: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::calculate_samples;
-    use crate::charts::adx::PERIOD;
+    use crate::charts::{AdxPoint, adx::PERIOD};
 
     #[test]
     fn adx_and_directional_lines_start_at_their_expected_lookbacks() {
@@ -197,6 +214,27 @@ mod tests {
         assert_eq!(points[PERIOD as usize].plus_di, Some(0.0));
         assert_eq!(points[PERIOD as usize].minus_di, Some(0.0));
         assert_eq!(points[(2 * PERIOD - 1) as usize].adx, Some(0.0));
+    }
+
+    #[test]
+    fn marks_downward_reversals_at_adx_peaks() {
+        let mut points = [10.0, 12.0, 15.0, 15.0, 14.0, 13.0, 16.0, 14.0].map(|adx| AdxPoint {
+            time: 0.0,
+            adx: Some(adx),
+            plus_di: None,
+            minus_di: None,
+            downward_reversal: false,
+        });
+
+        super::mark_adx_downward_reversals(&mut points);
+
+        let reversals = points
+            .iter()
+            .enumerate()
+            .filter(|(_, point)| point.downward_reversal)
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        assert_eq!(reversals, [3, 6]);
     }
 
     #[test]

@@ -79,6 +79,7 @@ pub struct AdxPoint {
     pub adx: Option<f64>,
     pub plus_di: Option<f64>,
     pub minus_di: Option<f64>,
+    pub downward_reversal: bool,
 }
 
 #[derive(Clone, Debug, Default)]
