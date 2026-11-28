@@ -1,11 +1,13 @@
 use eframe::egui::{self, Color32, Stroke};
-use egui_plot::{HLine, HPlacement, Line, Plot, PlotPoint, PlotPoints, Polygon, Text};
+use egui_plot::{
+    HLine, HPlacement, Line, MarkerShape, Plot, PlotPoint, PlotPoints, Points, Polygon, Text,
+};
 use std::collections::BTreeMap;
 
 use crate::{
     app_log::AppLogger,
     charts::IndicatorSnapshot,
-    market::ChartSnapshot,
+    market::{BarSnapshot, ChartSnapshot},
     theme::{GRID, PROFILE_BEARISH, PROFILE_BULLISH, TEXT},
 };
 
@@ -23,6 +25,14 @@ struct DisplayLevel {
     sell_qty: u128,
     delta: i128,
     is_poc: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LivePrice {
+    timestamp_ms: u64,
+    price: f64,
+    low: f64,
+    high: f64,
 }
 
 pub(crate) fn show(
@@ -133,9 +143,10 @@ pub(crate) fn show(
         return;
     };
 
+    let live_price = latest_live_price(&snapshot.full_bars);
     let is_calculating = indicator_snapshot.source_generation < snapshot.generation;
     show_summary(ui, candle, unix_time_ms(), is_calculating);
-    draw_footprint(ui, feed_id, chart_id, candle, level_group);
+    draw_footprint(ui, feed_id, chart_id, candle, level_group, live_price);
 }
 
 fn show_waiting(ui: &mut egui::Ui) {
@@ -146,6 +157,22 @@ fn show_waiting(ui: &mut egui::Ui) {
                 .small(),
         );
     });
+}
+
+fn latest_live_price(bars: &[BarSnapshot]) -> Option<LivePrice> {
+    let bar = bars.iter().rev().find(|bar| !bar.is_final)?;
+    let price = bar.candle.close;
+    let low = bar.candle.low.min(price);
+    let high = bar.candle.high.max(price);
+    [price, low, high]
+        .iter()
+        .all(|value| value.is_finite())
+        .then_some(LivePrice {
+            timestamp_ms: bar.timestamp_ms,
+            price,
+            low,
+            high,
+        })
 }
 
 fn show_summary(ui: &mut egui::Ui, candle: &FootprintCandle, now_ms: u64, is_calculating: bool) {
@@ -326,6 +353,7 @@ fn draw_footprint(
     chart_id: u64,
     candle: &FootprintCandle,
     level_group: usize,
+    live_price: Option<LivePrice>,
 ) {
     if candle.levels.is_empty() {
         return;
@@ -375,12 +403,16 @@ fn draw_footprint(
     let row_half_height = (grouped_tick_size * 0.5).max(1.0 / price_divisor);
     let low = candle.low as f64 / price_divisor;
     let high = candle.high as f64 / price_divisor;
-    let y_min = low.min(high) - row_half_height * 2.0;
-    let y_max = low.max(high) + row_half_height * 2.0;
+    let fit_low = live_price.map_or(low, |live| low.min(live.low));
+    let fit_high = live_price.map_or(high, |live| high.max(live.high));
+    let y_min = fit_low.min(fit_high) - row_half_height * 2.0;
+    let y_max = fit_low.max(fit_high) + row_half_height * 2.0;
     let fit_memory_id =
         ui.make_persistent_id(egui::IdSalt::new(("footprint-auto-fit", feed_id, chart_id)));
+    let live_fit =
+        live_price.map(|live| (live.timestamp_ms, live.low.to_bits(), live.high.to_bits()));
     let fit_signature = format!(
-        "{}:{}:{}:{:?}",
+        "{}:{}:{}:{:?}:{live_fit:?}",
         candle.timestamp_ms, candle.end_timestamp_ms, level_group, candle.coverage.revisions
     );
     let previous_fit = ui.ctx().data(|data| data.get_temp::<String>(fit_memory_id));
@@ -549,6 +581,18 @@ fn draw_footprint(
             );
         }
 
+        if let Some(live) = live_price {
+            let marker_x = tower_right + body_width * 0.06;
+            plot_ui.points(
+                Points::new("Precio actual", vec![[marker_x, live.price]])
+                    .shape(MarkerShape::Left)
+                    .color(GOLD)
+                    .radius(5.5)
+                    .filled(true)
+                    .allow_hover(false),
+            );
+        }
+
         for (index, level) in grouped_levels[first_visible..last_visible]
             .iter()
             .enumerate()
@@ -624,11 +668,38 @@ fn unix_time_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        LEVEL_GROUP_OPTIONS, aggregate_display_levels, delta_color, format_price, format_quantity,
-        format_signed_quantity,
+        LEVEL_GROUP_OPTIONS, LivePrice, aggregate_display_levels, delta_color, format_price,
+        format_quantity, format_signed_quantity, latest_live_price,
     };
     use crate::charts::footprint::FootprintLevel;
+    use crate::market::{BarSnapshot, test_bar_snapshot};
     use crate::theme::{PROFILE_BEARISH, PROFILE_BULLISH, TEXT};
+    use serde_json::json;
+
+    fn price_bar(
+        timestamp_ms: u64,
+        low: f64,
+        high: f64,
+        close: f64,
+        is_final: bool,
+    ) -> BarSnapshot {
+        test_bar_snapshot(
+            json!({
+                "timestamp": timestamp_ms,
+                "header": {"price_scale": 0},
+                "price": {
+                    "open": low,
+                    "high": high,
+                    "low": low,
+                    "close": close
+                },
+                "volume": 0
+            }),
+            1,
+            is_final,
+            false,
+        )
+    }
 
     #[test]
     fn formats_schema_scaled_values_without_losing_precision() {
@@ -704,5 +775,31 @@ mod tests {
         assert_eq!(delta_color(1), PROFILE_BULLISH);
         assert_eq!(delta_color(-1), PROFILE_BEARISH);
         assert_eq!(delta_color(0), TEXT);
+    }
+
+    #[test]
+    fn live_price_uses_the_latest_forming_bar_and_its_price_range() {
+        let bars = [
+            price_bar(0, 100.0, 105.0, 102.0, true),
+            price_bar(60_000, 101.0, 107.0, 104.0, false),
+            price_bar(120_000, 103.0, 108.0, 106.0, false),
+        ];
+
+        assert_eq!(
+            latest_live_price(&bars),
+            Some(LivePrice {
+                timestamp_ms: 120_000,
+                price: 106.0,
+                low: 103.0,
+                high: 108.0,
+            })
+        );
+    }
+
+    #[test]
+    fn live_price_is_absent_when_all_bars_are_final() {
+        let bars = [price_bar(0, 100.0, 105.0, 102.0, true)];
+
+        assert_eq!(latest_live_price(&bars), None);
     }
 }
