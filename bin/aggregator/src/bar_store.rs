@@ -28,6 +28,44 @@ const CHECKPOINT_EVERY_RECORDS: u64 = 128;
 const CHECKPOINT_EVERY_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_BAR_SIZE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Returns the legacy timeframe root used by server history readers.
+pub fn timeframe_store_path(base: &Path, timeframe: &str) -> PathBuf {
+    if timeframe == "1m" {
+        return base.to_path_buf();
+    }
+    let Some(file_name) = base.file_stem().and_then(|name| name.to_str()) else {
+        return base.to_path_buf();
+    };
+    let name = match base.extension().and_then(|extension| extension.to_str()) {
+        Some(extension) => format!("{file_name}-{timeframe}.{extension}"),
+        None => format!("{file_name}-{timeframe}"),
+    };
+    base.with_file_name(name)
+}
+
+/// Gives each `(source, symbol, timeframe)` one append-only store directory.
+pub fn series_store_path(
+    base: &Path,
+    timeframe: &str,
+    source: &str,
+    symbol: &str,
+) -> Result<PathBuf> {
+    ensure!(
+        is_path_segment(source) && is_path_segment(symbol),
+        "Bar store source and symbol must be non-empty alphanumeric topic segments"
+    );
+    Ok(timeframe_store_path(base, timeframe)
+        .join(source)
+        .join(symbol))
+}
+
+fn is_path_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct BarKey {
     /// Key ordering is series first, then time, to keep each series contiguous.
@@ -1100,12 +1138,15 @@ fn sync_directory(directory: &Path) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BarKey, BarStore, MAX_BAR_SIZE_BYTES, segment_path, validate_serialized_size};
+    use super::{
+        BarKey, BarStore, MAX_BAR_SIZE_BYTES, segment_path, series_store_path,
+        validate_serialized_size,
+    };
     use crate::model::{Tick, build_bar_for_timeframe};
     use std::{
         fs,
         io::Write,
-        path::PathBuf,
+        path::{Path, PathBuf},
         sync::atomic::{AtomicU64, Ordering},
     };
 
@@ -1129,6 +1170,19 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn series_store_paths_are_isolated_and_reject_path_traversal() {
+        assert_eq!(
+            series_store_path(Path::new("/data/bars"), "5m", "binance", "BTCUSDT").unwrap(),
+            PathBuf::from("/data/bars-5m/binance/BTCUSDT")
+        );
+        assert_ne!(
+            series_store_path(Path::new("/data/bars"), "1m", "binance", "BTCUSDT").unwrap(),
+            series_store_path(Path::new("/data/bars"), "1m", "dydx", "BTCUSDT").unwrap()
+        );
+        assert!(series_store_path(Path::new("/data/bars"), "1m", "binance", "../BTCUSDT").is_err());
     }
 
     fn bar(timestamp: u64, symbol: &str, price: u64) -> crate::model::Bar {

@@ -47,10 +47,13 @@ async fn main() -> Result<()> {
             config.questdb_sf_dir.display()
         )
     })?;
-    let mut ids =
-        IdRegistry::load_for_timeframe(config.id_registry_path.clone(), &config.timeframe)?;
+    let mut ids = IdRegistry::load(config.id_registry_path.clone())?;
     let bar_store = Arc::new(BarStore::open(
         config.bar_store_dir.clone(),
+        config.bar_store_segment_bytes,
+    )?);
+    let legacy_bar_store = Arc::new(BarStore::open_read_only(
+        config.legacy_bar_store_dir.clone(),
         config.bar_store_segment_bytes,
     )?);
     info!(
@@ -66,6 +69,8 @@ async fn main() -> Result<()> {
     let mut producers = BTreeMap::<String, Producer<TokioExecutor>>::new();
 
     info!(
+        source = %config.source,
+        symbol = %config.symbol,
         timeframe = %config.timeframe,
         pulsar_namespace = %config.pulsar_namespace,
         poll_seconds = config.poll_interval_seconds,
@@ -81,8 +86,38 @@ async fn main() -> Result<()> {
     let mut live_poll = interval_at(Instant::now() + live_period, live_period);
     live_poll.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut live_snapshots = BTreeMap::<(u64, String, String), String>::new();
-    let mut next_bucket_ms =
-        initialize_cursor(Arc::clone(&questdb), &config.timeframe, config.timeframe_ms).await?;
+    #[cfg(unix)]
+    let shutdown_signal = {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .context("Failed to register SIGTERM handler")?;
+        async move {
+            tokio::select! {
+                signal = tokio::signal::ctrl_c() => {
+                    signal.context("Failed waiting for Ctrl-C")?;
+                }
+                _ = terminate.recv() => {}
+            }
+            Ok::<(), anyhow::Error>(())
+        }
+    };
+    #[cfg(not(unix))]
+    let shutdown_signal = async {
+        tokio::signal::ctrl_c()
+            .await
+            .context("Failed waiting for Ctrl-C")?;
+        Ok::<(), anyhow::Error>(())
+    };
+    tokio::pin!(shutdown_signal);
+    let mut next_bucket_ms = initialize_cursor(
+        Arc::clone(&questdb),
+        &config.source,
+        &config.symbol,
+        &config.timeframe,
+        config.timeframe_ms,
+        Arc::clone(&legacy_bar_store),
+    )
+    .await?;
 
     // Run once at startup to recover completed bars and outbox events, then
     // continue on the configured cadence.
@@ -94,6 +129,7 @@ async fn main() -> Result<()> {
         &mut ids,
         &mut next_bucket_ms,
         Arc::clone(&bar_store),
+        Arc::clone(&legacy_bar_store),
     )
     .await
     {
@@ -129,6 +165,7 @@ async fn main() -> Result<()> {
                     &mut ids,
                     &mut next_bucket_ms,
                     Arc::clone(&bar_store),
+                    Arc::clone(&legacy_bar_store),
                 ).await {
                     error!(
                     error = %format!("{error:#}"),
@@ -151,8 +188,8 @@ async fn main() -> Result<()> {
                     );
                 }
             }
-            signal = tokio::signal::ctrl_c() => {
-                signal.context("Failed waiting for Ctrl-C")?;
+            signal = &mut shutdown_signal => {
+                signal?;
                 info!("Aggregator shutdown requested");
                 break;
             }
@@ -214,22 +251,57 @@ fn aligned_next_poll(config: &Config, period: Duration) -> Instant {
 
 async fn initialize_cursor(
     db: Arc<QuestDb>,
+    source: &str,
+    symbol: &str,
     timeframe: &str,
     timeframe_ms: u64,
+    legacy_bar_store: Arc<BarStore>,
 ) -> Result<Option<u64>> {
     let saved = {
         let db = Arc::clone(&db);
         let timeframe = timeframe.to_string();
-        tokio::task::spawn_blocking(move || persistence::read_cursor_ms(&db, &timeframe))
-            .await
-            .context("QuestDB cursor query task failed")??
+        let state_key = persistence::cursor_state_key(source, symbol);
+        tokio::task::spawn_blocking(move || {
+            persistence::read_cursor_ms(&db, &timeframe, &state_key)
+        })
+        .await
+        .context("QuestDB cursor query task failed")??
     };
     if saved.is_some() {
         return Ok(saved);
     }
+    let has_legacy_bars = {
+        let legacy_bar_store = Arc::clone(&legacy_bar_store);
+        let source = source.to_string();
+        let symbol = symbol.to_string();
+        let timeframe = timeframe.to_string();
+        tokio::task::spawn_blocking(move || {
+            Ok::<_, anyhow::Error>(
+                !legacy_bar_store
+                    .read_last_n(&source, &symbol, &timeframe, 1)?
+                    .is_empty(),
+            )
+        })
+        .await
+        .context("Legacy Bar store lookup task failed")??
+    };
+    if has_legacy_bars {
+        let legacy_cursor = {
+            let db = Arc::clone(&db);
+            let timeframe = timeframe.to_string();
+            tokio::task::spawn_blocking(move || persistence::read_legacy_cursor_ms(&db, &timeframe))
+                .await
+                .context("Legacy QuestDB cursor query task failed")??
+        };
+        if legacy_cursor.is_some() {
+            return Ok(legacy_cursor);
+        }
+    }
     let first_tick = {
         let db = Arc::clone(&db);
-        tokio::task::spawn_blocking(move || persistence::first_tick_time(&db))
+        let source = source.to_string();
+        let symbol = symbol.to_string();
+        tokio::task::spawn_blocking(move || persistence::first_tick_time(&db, &source, &symbol))
             .await
             .context("QuestDB first tick query task failed")??
     };
@@ -250,11 +322,15 @@ async fn run_cycle(
     ids: &mut IdRegistry,
     next_bucket_ms: &mut Option<u64>,
     bar_store: Arc<BarStore>,
+    legacy_bar_store: Arc<BarStore>,
 ) -> Result<()> {
     dispatch_pending_events(
         Arc::clone(&db),
         Arc::clone(&bar_store),
+        Arc::clone(&legacy_bar_store),
         &config.timeframe,
+        &config.source,
+        &config.symbol,
         pulsar,
         producers,
         &config.pulsar_namespace,
@@ -262,15 +338,24 @@ async fn run_cycle(
     .await?;
 
     if next_bucket_ms.is_none() {
-        *next_bucket_ms =
-            initialize_cursor(Arc::clone(&db), &config.timeframe, config.timeframe_ms).await?;
+        *next_bucket_ms = initialize_cursor(
+            Arc::clone(&db),
+            &config.source,
+            &config.symbol,
+            &config.timeframe,
+            config.timeframe_ms,
+            Arc::clone(&legacy_bar_store),
+        )
+        .await?;
     }
     let Some(next) = *next_bucket_ms else {
         return Ok(());
     };
     let first_tick = {
         let db = Arc::clone(&db);
-        tokio::task::spawn_blocking(move || persistence::first_tick_time(&db))
+        let source = config.source.clone();
+        let symbol = config.symbol.clone();
+        tokio::task::spawn_blocking(move || persistence::first_tick_time(&db, &source, &symbol))
             .await
             .context("QuestDB first tick query task failed")??
     };
@@ -300,17 +385,23 @@ async fn run_cycle(
     while bucket_ms <= latest_closed_start {
         process_bucket(
             Arc::clone(&db),
+            &config.source,
+            &config.symbol,
             &config.timeframe,
             interval_ms,
             ids,
             bucket_ms,
             Arc::clone(&bar_store),
+            Arc::clone(&legacy_bar_store),
         )
         .await?;
         dispatch_pending_events(
             Arc::clone(&db),
             Arc::clone(&bar_store),
+            Arc::clone(&legacy_bar_store),
             &config.timeframe,
+            &config.source,
+            &config.symbol,
             pulsar,
             producers,
             &config.pulsar_namespace,
@@ -324,8 +415,9 @@ async fn run_cycle(
             {
                 let db = Arc::clone(&db);
                 let timeframe = config.timeframe.clone();
+                let state_key = persistence::cursor_state_key(&config.source, &config.symbol);
                 tokio::task::spawn_blocking(move || {
-                    persistence::persist_cursor(&db, &timeframe, following)
+                    persistence::persist_cursor(&db, &timeframe, &state_key, following)
                 })
                 .await
                 .context("QuestDB cursor persistence task failed")??;
@@ -370,9 +462,13 @@ async fn run_live_cycle(
 
     let ticks = {
         let db = Arc::clone(&db);
-        tokio::task::spawn_blocking(move || persistence::load_ticks(&db, start_us, end_us))
-            .await
-            .context("QuestDB live tick query task failed")??
+        let source = config.source.clone();
+        let symbol = config.symbol.clone();
+        tokio::task::spawn_blocking(move || {
+            persistence::load_ticks(&db, &source, &symbol, start_us, end_us)
+        })
+        .await
+        .context("QuestDB live tick query task failed")??
     };
     let mut groups = BTreeMap::<(String, String), Vec<Tick>>::new();
     for tick in ticks {
@@ -453,11 +549,14 @@ fn live_event_id(bar: &Bar) -> String {
 
 async fn process_bucket(
     db: Arc<QuestDb>,
+    source: &str,
+    symbol: &str,
     timeframe: &str,
     timeframe_ms: u64,
     ids: &mut IdRegistry,
     bucket_start_ms: u64,
     bar_store: Arc<BarStore>,
+    legacy_bar_store: Arc<BarStore>,
 ) -> Result<()> {
     let start_us = i64::try_from(
         bucket_start_ms
@@ -473,9 +572,13 @@ async fn process_bucket(
     )?;
     let ticks = {
         let db = Arc::clone(&db);
-        tokio::task::spawn_blocking(move || persistence::load_ticks(&db, start_us, end_us))
-            .await
-            .context("QuestDB tick query task failed")??
+        let source = source.to_string();
+        let symbol = symbol.to_string();
+        tokio::task::spawn_blocking(move || {
+            persistence::load_ticks(&db, &source, &symbol, start_us, end_us)
+        })
+        .await
+        .context("QuestDB tick query task failed")??
     };
     if ticks.is_empty() {
         return Ok(());
@@ -491,6 +594,7 @@ async fn process_bucket(
     let keys = groups.keys().cloned().collect::<Vec<_>>();
     let existing = {
         let bar_store = Arc::clone(&bar_store);
+        let legacy_bar_store = Arc::clone(&legacy_bar_store);
         let timeframe = timeframe.to_string();
         tokio::task::spawn_blocking(move || {
             let mut bars = BTreeMap::new();
@@ -501,7 +605,12 @@ async fn process_bucket(
                     symbol.clone(),
                     timeframe.clone(),
                 );
-                bars.insert((source, symbol), bar_store.read(&key)?);
+                let current = bar_store.read(&key)?;
+                let existing = match current {
+                    Some(bar) => Some((bar, false)),
+                    None => legacy_bar_store.read(&key)?.map(|bar| (bar, true)),
+                };
+                bars.insert((source, symbol), existing);
             }
             Ok::<_, anyhow::Error>(bars)
         })
@@ -522,9 +631,11 @@ async fn process_bucket(
         .with_context(|| {
             format!("Failed to aggregate {source}/{symbol} at {bucket_start_ms} ({timeframe})")
         })?;
-        let prior = existing
+        let prior_entry = existing
             .get(&(source.clone(), symbol.clone()))
             .and_then(Option::as_ref);
+        let prior = prior_entry.map(|(bar, _)| bar);
+        let from_legacy_store = prior_entry.is_some_and(|(_, is_legacy)| *is_legacy);
         let mut changed = true;
         if let Some(prior) = prior {
             bar.revision = prior.revision;
@@ -545,13 +656,22 @@ async fn process_bucket(
             let db = Arc::clone(&db);
             let event_id = event_id.clone();
             let timeframe = timeframe.to_string();
+            let event_source = source.clone();
+            let event_symbol = symbol.clone();
             tokio::task::spawn_blocking(move || {
-                persistence::outbox_event_exists(&db, &timeframe, time_us, &event_id)
+                persistence::outbox_event_exists(
+                    &db,
+                    &timeframe,
+                    time_us,
+                    &event_id,
+                    &event_source,
+                    &event_symbol,
+                )
             })
             .await
             .context("QuestDB outbox lookup task failed")??
         };
-        if changed {
+        if changed || from_legacy_store {
             persist_bar(Arc::clone(&bar_store), &bar).await?;
         }
         if !changed && event_exists {
@@ -597,7 +717,10 @@ async fn persist_event(db: Arc<QuestDb>, timeframe: &str, bar: &Bar, event_id: &
 async fn dispatch_pending_events(
     db: Arc<QuestDb>,
     bar_store: Arc<BarStore>,
+    legacy_bar_store: Arc<BarStore>,
     timeframe: &str,
+    source: &str,
+    symbol: &str,
     pulsar: &Pulsar<TokioExecutor>,
     producers: &mut BTreeMap<String, Producer<TokioExecutor>>,
     pulsar_namespace: &str,
@@ -605,15 +728,20 @@ async fn dispatch_pending_events(
     let pending = {
         let db = Arc::clone(&db);
         let timeframe = timeframe.to_string();
-        tokio::task::spawn_blocking(move || persistence::pending_events(&db, &timeframe))
-            .await
-            .context("QuestDB outbox query task failed")??
+        let source = source.to_string();
+        let symbol = symbol.to_string();
+        tokio::task::spawn_blocking(move || {
+            persistence::pending_events(&db, &timeframe, &source, &symbol)
+        })
+        .await
+        .context("QuestDB outbox query task failed")??
     };
     for event in pending {
         let bar_store = Arc::clone(&bar_store);
+        let legacy_bar_store = Arc::clone(&legacy_bar_store);
         let event_for_payload = event.clone();
         let payload = tokio::task::spawn_blocking(move || {
-            pending_event_payload(&bar_store, &event_for_payload)
+            pending_event_payload(&bar_store, &legacy_bar_store, &event_for_payload)
         })
         .await
         .context("Bar event reconstruction task failed")??;
@@ -629,7 +757,11 @@ async fn dispatch_pending_events(
     Ok(())
 }
 
-fn pending_event_payload(bar_store: &BarStore, event: &PendingEvent) -> Result<String> {
+fn pending_event_payload(
+    bar_store: &BarStore,
+    legacy_bar_store: &BarStore,
+    event: &PendingEvent,
+) -> Result<String> {
     anyhow::ensure!(
         event.time_us % 1_000 == 0,
         "Outbox event timestamp is not aligned to a Bar millisecond"
@@ -643,20 +775,16 @@ fn pending_event_payload(bar_store: &BarStore, event: &PendingEvent) -> Result<S
         event.symbol.clone(),
         event.timeframe.clone(),
     );
-    let bar = bar_store
-        .read(&key)?
-        .with_context(|| format!("Bar store has no Bar for outbox event {}", event.event_id))?;
-    anyhow::ensure!(
-        bar.revision == event.revision,
-        "Bar store revision {} does not match outbox event {} revision {}",
-        bar.revision,
-        event.event_id,
-        event.revision
-    );
-    anyhow::ensure!(
-        event.event_id == format!("{}:r{}", bar.bar_key, bar.revision),
-        "Outbox event ID does not match its stored Bar"
-    );
+    let current = bar_store.read(&key)?;
+    let legacy = legacy_bar_store.read(&key)?;
+    let bar = [current, legacy]
+        .into_iter()
+        .flatten()
+        .find(|bar| {
+            bar.revision == event.revision
+                && event.event_id == format!("{}:r{}", bar.bar_key, bar.revision)
+        })
+        .with_context(|| format!("No Bar matches outbox event {}", event.event_id))?;
     let event_type = format!("bar.{}", bar.timeframe);
     let envelope = BarEvent {
         event_id: &event.event_id,
@@ -799,6 +927,8 @@ mod tests {
         let config = Config {
             pulsar_url: "pulsar://localhost:6650".to_string(),
             pulsar_namespace: "persistent://public/default".to_string(),
+            source: "binance".to_string(),
+            symbol: "BTCUSDT".to_string(),
             timeframe: "1m".to_string(),
             timeframe_ms: 60_000,
             questdb_connect: "ws::addr=localhost:9000".to_string(),
@@ -806,6 +936,7 @@ mod tests {
             questdb_max_buf_size_bytes: 128 * 1024 * 1024,
             questdb_sf_max_segment_bytes: 128 * 1024 * 1024,
             bar_store_dir: PathBuf::from("/tmp/aggregator-bars"),
+            legacy_bar_store_dir: PathBuf::from("/tmp/aggregator-bars-legacy"),
             bar_store_segment_bytes: 256 * 1024 * 1024,
             id_registry_path: PathBuf::from("/tmp/aggregator-ids.json"),
             poll_interval_seconds: 60,
@@ -872,13 +1003,18 @@ mod tests {
     }
 
     #[test]
-    fn pending_final_event_is_reconstructed_from_the_local_bar_store() {
+    fn pending_final_event_can_be_reconstructed_from_the_legacy_bar_store() {
         let unique = NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed);
         let directory = std::env::temp_dir().join(format!(
             "aggregator-outbox-rebuild-{}-{unique}",
             std::process::id()
         ));
+        let legacy_directory = directory.with_file_name(format!(
+            "aggregator-outbox-legacy-{}-{unique}",
+            std::process::id()
+        ));
         let store = BarStore::open(&directory, 1024 * 1024).unwrap();
+        let legacy_store = BarStore::open(&legacy_directory, 1024 * 1024).unwrap();
         let bar = build_bar_for_timeframe(
             &[Tick {
                 time_us: 1_000,
@@ -896,7 +1032,7 @@ mod tests {
             1,
         )
         .unwrap();
-        store.write(&bar).unwrap();
+        legacy_store.write(&bar).unwrap();
         let event = PendingEvent {
             time_us: 0,
             event_id: format!("{}:r{}", bar.bar_key, bar.revision),
@@ -906,7 +1042,7 @@ mod tests {
             revision: bar.revision,
         };
 
-        let payload = pending_event_payload(&store, &event).unwrap();
+        let payload = pending_event_payload(&store, &legacy_store, &event).unwrap();
         let decoded: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(decoded["event_id"], event.event_id);
         assert_eq!(decoded["is_final"], true);
@@ -914,9 +1050,11 @@ mod tests {
 
         let mut stale_event = event;
         stale_event.revision += 1;
-        assert!(pending_event_payload(&store, &stale_event).is_err());
+        assert!(pending_event_payload(&store, &legacy_store, &stale_event).is_err());
 
         drop(store);
+        drop(legacy_store);
         fs::remove_dir_all(directory).unwrap();
+        fs::remove_dir_all(legacy_directory).unwrap();
     }
 }

@@ -3,7 +3,9 @@ kind: Kustomization
 namespace: default
 resources:
   - ../base
+  - ../base/aggregators
   - infra.yaml
+  - aggregator-storage.yaml
 configMapGenerator:
   - name: ingestor-binance-config
     files:
@@ -11,3 +13,37 @@ configMapGenerator:
   - name: ingestor-dydx-config
     files:
       - config.yaml=ingestor-dydx.yaml
+  - name: aggregator-runtime
+    envs:
+      - aggregator.env
+patches:
+  - target:
+      kind: Deployment
+      name: aggregator-binance-adausdt-1m
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: aggregator-binance-adausdt-1m
+      spec:
+        replicas: 0
+  - target:
+      kind: Deployment
+      name: aggregator-binance-ethusdt-1m
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: aggregator-binance-ethusdt-1m
+      spec:
+        replicas: 0
+  - target:
+      kind: Deployment
+      name: aggregator-binance-solusdt-1m
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: aggregator-binance-solusdt-1m
+      spec:
+        replicas: 0

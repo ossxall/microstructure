@@ -27,6 +27,7 @@ dependencies = [
  "chrono",
  "crc32fast",
  "dotenvy",
+ "libc",
  "memmap2",
  "num-bigint",
  "pulsar",

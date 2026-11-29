@@ -3,6 +3,8 @@ kind: Kustomization
 namespace: default
 resources:
   - ../base
+  - ../base/aggregators
+  - aggregator-storage.yaml
 configMapGenerator:
   - name: ingestor-binance-config
     files:
@@ -10,6 +12,11 @@ configMapGenerator:
   - name: ingestor-dydx-config
     files:
       - config.yaml=ingestor-dydx.yaml
+  - name: aggregator-runtime
+    envs:
+      - aggregator.env
 images:
   - name: microstructure/ingestor
     newName: registry.example.com/microstructure/ingestor
+  - name: microstructure/aggregator
+    newName: registry.example.com/microstructure/aggregator

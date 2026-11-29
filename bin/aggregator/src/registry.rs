@@ -15,9 +15,11 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use std::{
     collections::{BTreeMap, HashSet},
-    fs,
+    fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
 };
 
@@ -43,50 +45,43 @@ impl IdRegistry {
         Ok(registry)
     }
 
-    pub fn load_for_timeframe(path: PathBuf, timeframe: &str) -> Result<Self> {
-        if timeframe == "1m" {
-            return Self::load(path);
+    pub fn ids_for(&mut self, source: &str, symbol: &str) -> Result<(u8, u16)> {
+        if let (Some(source_id), Some(symbol_id)) =
+            (self.sources.get(source), self.symbols.get(symbol))
+        {
+            return Ok((*source_id, *symbol_id));
         }
 
-        let file_name = path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .context("ID registry filename is not valid UTF-8")?;
-        let extension = path.extension().and_then(|extension| extension.to_str());
-        let timeframe_file = match extension {
-            Some(extension) => format!("{file_name}-{timeframe}.{extension}"),
-            None => format!("{file_name}-{timeframe}"),
-        };
-        Self::load(path.with_file_name(timeframe_file))
-    }
-
-    pub fn ids_for(&mut self, source: &str, symbol: &str) -> Result<(u8, u16)> {
+        let _lock = lock_registry(&self.path)?;
+        let mut latest = Self::load(self.path.clone())?;
         let mut changed = false;
-        let source_id = match self.sources.get(source) {
+        let source_id = match latest.sources.get(source) {
             Some(id) => *id,
             None => {
                 let id = next_id(
-                    self.sources.values().copied().map(u16::from),
+                    latest.sources.values().copied().map(u16::from),
                     u8::MAX.into(),
                 )?;
                 let id = u8::try_from(id)?;
-                self.sources.insert(source.to_string(), id);
+                latest.sources.insert(source.to_string(), id);
                 changed = true;
                 id
             }
         };
-        let symbol_id = match self.symbols.get(symbol) {
+        let symbol_id = match latest.symbols.get(symbol) {
             Some(id) => *id,
             None => {
-                let id = next_id(self.symbols.values().copied(), u16::MAX)?;
-                self.symbols.insert(symbol.to_string(), id);
+                let id = next_id(latest.symbols.values().copied(), u16::MAX)?;
+                latest.symbols.insert(symbol.to_string(), id);
                 changed = true;
                 id
             }
         };
         if changed {
-            self.save()?;
+            latest.save()?;
         }
+        self.sources = latest.sources;
+        self.symbols = latest.symbols;
         Ok((source_id, symbol_id))
     }
 
@@ -109,6 +104,35 @@ impl IdRegistry {
         })?;
         Ok(())
     }
+}
+
+fn lock_registry(path: &Path) -> Result<File> {
+    let parent = path
+        .parent()
+        .context("ID registry path has no parent directory")?;
+    fs::create_dir_all(parent).with_context(|| format!("Failed to create {}", parent.display()))?;
+    let mut lock_name = path
+        .file_name()
+        .context("ID registry path has no filename")?
+        .to_os_string();
+    lock_name.push(".lock");
+    let lock_path = path.with_file_name(lock_name);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("Failed to open ID registry lock {}", lock_path.display()))?;
+    #[cfg(unix)]
+    {
+        let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("Failed to lock ID registry {}", path.display()));
+        }
+    }
+    Ok(file)
 }
 
 fn next_id(values: impl Iterator<Item = u16>, max: u16) -> Result<u16> {
@@ -137,7 +161,13 @@ mod tests {
             std::process::id(),
             std::thread::current().name().unwrap_or("test")
         ));
+        let lock_path = path.with_file_name(format!(
+            "aggregator-ids-{}-{}.json.lock",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&lock_path);
 
         let mut registry = IdRegistry::load(path.clone()).unwrap();
         let first = registry.ids_for("binance", "BTCUSDT").unwrap();
@@ -149,21 +179,37 @@ mod tests {
         let mut reloaded = IdRegistry::load(path.clone()).unwrap();
         assert_eq!(reloaded.ids_for("binance", "BTCUSDT").unwrap(), first);
         let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(lock_path);
     }
 
     #[test]
-    fn timeframe_registry_paths_are_isolated_without_moving_the_1m_registry() {
-        let path = std::path::PathBuf::from("/tmp/aggregator-ids.json");
-        let one_minute = IdRegistry::load_for_timeframe(path.clone(), "1m").unwrap();
-        let five_minutes = IdRegistry::load_for_timeframe(path, "5m").unwrap();
+    fn independent_registry_instances_allocate_unique_ids_under_contention() {
+        let unique = std::process::id();
+        let path = std::env::temp_dir().join(format!("aggregator-ids-shared-{unique}.json"));
+        let lock_path = path.with_file_name(format!("aggregator-ids-shared-{unique}.json.lock"));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&lock_path);
 
-        assert_eq!(
-            one_minute.path,
-            std::path::PathBuf::from("/tmp/aggregator-ids.json")
-        );
-        assert_eq!(
-            five_minutes.path,
-            std::path::PathBuf::from("/tmp/aggregator-ids-5m.json")
-        );
+        let first_path = path.clone();
+        let first = std::thread::spawn(move || {
+            IdRegistry::load(first_path)
+                .unwrap()
+                .ids_for("binance", "BTCUSDT")
+                .unwrap()
+        });
+        let second_path = path.clone();
+        let second = std::thread::spawn(move || {
+            IdRegistry::load(second_path)
+                .unwrap()
+                .ids_for("dydx", "BTC-USD")
+                .unwrap()
+        });
+
+        let first = first.join().unwrap();
+        let second = second.join().unwrap();
+        assert_ne!(first.0, second.0);
+        assert_ne!(first.1, second.1);
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(lock_path);
     }
 }

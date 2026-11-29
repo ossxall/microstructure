@@ -1,9 +1,10 @@
 # Aggregator
 
-Builds bars for its configured timeframe from the shared `ticks` table in
-QuestDB, stores them in timeframe-isolated tables, and publishes each JSON event
-to a source/symbol/timeframe-specific Pulsar topic. The code default timeframe is
-`1m`; the sample `.env.example` explicitly configures `5m`. Supported timeframes
+Each aggregator instance owns exactly one `(source, symbol, timeframe)` series.
+It reads matching rows from the shared `ticks` table in QuestDB, stores finalized
+bars in a series-specific append-only BarStore, and publishes events to that
+series' Pulsar topic. Source and symbol are required; the code default timeframe
+is `1m`, while the sample `.env.example` configures `5m`. Supported timeframes
 are `1m`, `5m`, `15m`, `30m`, `1h`, `4h`, and `1d`.
 While a timeframe window is open, it also publishes a complete live snapshot
 once per `LIVE_POLL_INTERVAL_MS` when the bar has changed. The default interval
@@ -20,12 +21,13 @@ cargo run --manifest-path bin/aggregator/Cargo.toml
 
 The process reads `.env.dev` from this directory; environment variables take
 precedence. The shared `ticks` table must be populated by the merger. Set
-`AGGREGATOR_TIMEFRAME` independently for each worker. If unset, the code uses
-`1m`; copying the sample `.env.example` to `.env.dev` configures this worker for
-`5m`. The `1m` worker uses `bar_events` (the event outbox) and
-`aggregator_state`; other timeframes use suffixed names, for example
-`bar_events_5m` and `aggregator_state_5m`. Finalized Bars are stored in the
-timeframe-specific local BarStore, not in QuestDB `bars_*` tables.
+`AGGREGATOR_SOURCE`, `AGGREGATOR_SYMBOL`, and `AGGREGATOR_TIMEFRAME` for each
+worker. Source/symbol values must be valid topic segments (ASCII letters,
+digits, `-` or `_`). The `1m` timeframe uses `bar_events` and `aggregator_state`;
+other timeframes use suffixed tables, such as `bar_events_5m` and
+`aggregator_state_5m`. Cursor and pending-event operations are filtered to the
+worker's series. Finalized Bars are stored outside QuestDB under a
+source/symbol/timeframe-specific BarStore directory.
 
 ## Processing and delivery
 
@@ -35,8 +37,8 @@ timeframe-specific local BarStore, not in QuestDB `bars_*` tables.
 - The bar and event envelope include `timeframe`. Pulsar topics are named
   `persistent://public/default/bars-{source}-{symbol}-{timeframe}`; for example,
   `bars-binance-BTCUSDT-1m`.
-- A bar is created for each `(source, symbol)` with at least one tick. Empty
-  windows do not produce bars.
+- A bar is created for the configured `(source, symbol)` when its window has at
+  least one tick. Empty windows do not produce bars.
 - The Bar JSON schema is documented in `logic.md`. Ordered `raw_ticks` retain
   every field available in the QuestDB tick row plus `time_us`, so consumers can
   independently verify the checksum.
@@ -67,29 +69,35 @@ timeframe-specific local BarStore, not in QuestDB `bars_*` tables.
   restart can recover a pending event. Older pending rows are also reconstructed
   from BarStore without reading their legacy payload; acknowledging the row
   clears that payload.
+  During migration from the previous shared-timeframe layout, the old store is
+  opened read-only to recover pending events and prior revisions; the server
+  merges those historical bars with the new per-series store.
   Existing published legacy rows and old `bars_*` tables are not automatically
   deleted. Event delivery is **at least once**; consumers should deduplicate
   using `event_id`.
-- Each timeframe has a separate outbox, cursor, ID registry, and local BarStore.
-  The `1m` worker retains the existing outbox, cursor, and registry names for
-  compatibility; other workers use timeframe-suffixed names.
+- Each timeframe has a separate outbox/state table and ID registry. Cursor keys,
+  store-and-forward directories, and local BarStores are scoped to the full
+  `(source, symbol, timeframe)` owner. The timeframe-wide ID registry uses an OS
+  file lock when allocating IDs so distinct workers keep globally unique,
+  stable source/symbol IDs.
 - The BarStore uses an in-memory sorted index with `write`, `upsert`, `read`,
   `read_last_n`, and a validated zero-copy archived view.
   Records are CRC-checked, 16-byte aligned, and held in segmented files;
   `index.json` is atomically checkpointed and any uncheckpointed tail is scanned
-  on startup. `/server` opens the same timeframe-specific directories read-only
-  and refreshes the append tail for history requests; it does not fall back to
+  on startup. `/server` opens the same per-series directories read-only and
+  refreshes the append tail for history requests; it does not fall back to
   QuestDB. Configure the same `AGGREGATOR_BAR_STORE_DIR` for both processes and
   keep it on persistent storage.
 - Bar identity in the local store is `(source, symbol, timeframe, timestamp)`.
   If a late tick falls within the rescan window, the aggregator recomputes the
   affected bar, increments its revision, appends the updated record, and emits
   a new event.
-- The timeframe-specific state table stores the next window to process, so
-  empty windows and catch-up after downtime do not lose the processing cursor.
-- Run a single active aggregator instance per timeframe/database: instances for
-  distinct timeframes have separate state and persistence, but two instances
-  configured for the same timeframe would still contend as writers.
+- The timeframe-specific state table stores the next window per source/symbol,
+  so empty windows and catch-up after downtime do not lose the processing cursor.
+- Run one active aggregator per `(source, symbol, timeframe)` tuple. Distinct
+  tuples—including tuples with the same timeframe—can run concurrently. Do not
+  scale a single Deployment above one replica: Kubernetes uses `Recreate` so an
+  old and new pod never write the same series store simultaneously.
 
 QuestDB and Pulsar do not share a transaction. The outbox closes the crash gap
 between local Bar persistence and publishing, but a crash after Pulsar accepts
@@ -166,9 +174,9 @@ whole bars, so at least the latest closed bar is rescanned. For example, a
 remain in QuestDB; increase this window or rebuild affected bars from the raw
 table if data can arrive later than the configured horizon.
 
-The source/symbol numeric IDs are allocated in the timeframe-specific registry
-derived from `AGGREGATOR_ID_REGISTRY`. Keep each registry on persistent storage
-and do not share it between active instances for the same timeframe.
+The source/symbol numeric IDs are allocated in a persistent registry shared by
+workers of the same timeframe and derived from `AGGREGATOR_ID_REGISTRY`. Keep the
+shared data volume persistent; do not run two active instances for the same tuple.
 
 ## Configuration
 
@@ -176,10 +184,12 @@ and do not share it between active instances for the same timeframe.
 | --- | --- | --- |
 | `PULSAR_URL` | `pulsar://localhost:6650` | Pulsar broker |
 | `PULSAR_NAMESPACE` | `persistent://public/default` | Namespace prefix for per-source/symbol/timeframe bar topics |
+| `AGGREGATOR_SOURCE` | required | Source this worker owns, e.g. `binance` |
+| `AGGREGATOR_SYMBOL` | required | Symbol this worker owns, e.g. `BTCUSDT` |
 | `AGGREGATOR_TIMEFRAME` | `1m` | Timeframe this worker owns; the sample `.env.example` sets `5m` |
 | `QUESTDB_CONNECT` | `ws::addr=localhost:9000` | QuestDB QWP connection |
-| `QUESTDB_SF_DIR` | `./data/questdb-sf` | Persistent QuestDB client store-and-forward directory |
-| `AGGREGATOR_BAR_STORE_DIR` | `./data/bars` | Append-only rkyv Bar segments and mmap index; isolated by timeframe |
+| `QUESTDB_SF_DIR` | `./data/questdb-sf` | Base for the persistent, per-series QuestDB client store-and-forward directory |
+| `AGGREGATOR_BAR_STORE_DIR` | `./data/bars` | Base for the append-only BarStore at `<timeframe-root>/<source>/<symbol>` |
 | `AGGREGATOR_BAR_SEGMENT_BYTES` | `268435456` | Target maximum segment size; an individual Bar can be up to 64 MiB |
 | `QUESTDB_MAX_BUF_SIZE_BYTES` | `134217728` | Maximum encoded QuestDB client buffer size; must be at least 32 MiB and no smaller than the segment size |
 | `QUESTDB_SF_MAX_SEGMENT_BYTES` | `134217728` | QuestDB store-and-forward segment size; must be at least 32 MiB |
@@ -187,7 +197,26 @@ and do not share it between active instances for the same timeframe.
 | `LIVE_POLL_INTERVAL_MS` | `1000` | Live bar snapshot cadence in milliseconds; must be greater than zero |
 | `ALLOWED_LATENESS_SECONDS` | `5` | Delay after timeframe close before first calculation |
 | `REPROCESS_MINUTES` | `5` | Late-tick horizon in minutes, rounded back to complete timeframe bars (at least one closed bar) |
-| `AGGREGATOR_ID_REGISTRY` | `./data/ids.json` | Persistent source/symbol ID map |
+| `AGGREGATOR_ID_REGISTRY` | `./data/ids.json` | Base filename for the persistent source/symbol ID registry (shared per timeframe) |
 
 Set the server's `PULSAR_NAMESPACE` to the same value as the aggregator when
 overriding the default namespace.
+
+## Kubernetes
+
+Build from the repository root with
+`docker build -f bin/aggregator/Dockerfile -t microstructure/aggregator:latest .`.
+The `infra/k8s/dev` overlay includes workers for Binance BTCUSDT and dYdX
+BTC-USD. The production overlay includes the configured Binance symbols and dYdX
+BTC-USD, all at `1m`; copy a worker manifest, change its name and
+`AGGREGATOR_TIMEFRAME`, and add it to `infra/k8s/base/aggregators/kustomization.yaml`
+to add another tuple.
+
+Apply an overlay with `kubectl apply -k infra/k8s/dev` or
+`kubectl apply -k infra/k8s/prod`. Each worker mounts the same `aggregator-data`
+PVC but writes only beneath its unique series directory. The PVC requests
+`ReadWriteMany`; the cluster must provide an RWX-capable filesystem with POSIX
+advisory file-lock support. Mount that same volume at `/data` in the history
+server so it can discover all series stores. Production endpoint values in
+`infra/k8s/prod/aggregator.env` are examples and must be replaced for the target
+cluster.

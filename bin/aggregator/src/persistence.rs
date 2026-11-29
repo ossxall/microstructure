@@ -34,7 +34,9 @@ pub struct PendingEvent {
     pub revision: u64,
 }
 
-pub const STATE_KEY: &str = "minute-cursor";
+pub fn cursor_state_key(source: &str, symbol: &str) -> String {
+    format!("cursor:{source}:{symbol}")
+}
 
 #[derive(Debug, Serialize)]
 pub struct BarEvent<'a> {
@@ -83,15 +85,25 @@ pub fn ensure_schema(db: &QuestDb, timeframe: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn load_ticks(db: &QuestDb, start_us: i64, end_us: i64) -> Result<Vec<Tick>> {
+pub fn load_ticks(
+    db: &QuestDb,
+    source: &str,
+    symbol: &str,
+    start_us: i64,
+    end_us: i64,
+) -> Result<Vec<Tick>> {
     let mut reader = db
         .borrow_reader()
         .context("Failed to open QuestDB tick reader")?;
     let mut cursor = reader
         .prepare(
             "SELECT timestamp, source, symbol, id, price, qty, is_buyer_maker \
-             FROM ticks WHERE timestamp >= $1 AND timestamp < $2 ORDER BY timestamp, id",
+             FROM ticks WHERE source = cast($1 as symbol) \
+             AND symbol = cast($2 as symbol) \
+             AND timestamp >= $3 AND timestamp < $4 ORDER BY timestamp, id",
         )
+        .bind_varchar(source)
+        .bind_varchar(symbol)
         .bind_timestamp_micros(start_us)
         .bind_timestamp_micros(end_us)
         .execute()
@@ -165,17 +177,19 @@ pub fn load_ticks(db: &QuestDb, start_us: i64, end_us: i64) -> Result<Vec<Tick>>
     Ok(ticks)
 }
 
-pub fn first_tick_time(db: &QuestDb) -> Result<Option<i64>> {
-    read_timestamp_scalar(db, "SELECT min(timestamp) FROM ticks")
-}
-
-fn read_timestamp_scalar(db: &QuestDb, sql: &str) -> Result<Option<i64>> {
+pub fn first_tick_time(db: &QuestDb, source: &str, symbol: &str) -> Result<Option<i64>> {
     let mut reader = db
         .borrow_reader()
         .context("Failed to open QuestDB scalar reader")?;
     let mut cursor = reader
-        .execute(sql)
-        .with_context(|| format!("Failed to run QuestDB query: {sql}"))?;
+        .prepare(
+            "SELECT min(timestamp) FROM ticks \
+             WHERE source = cast($1 as symbol) AND symbol = cast($2 as symbol)",
+        )
+        .bind_varchar(source)
+        .bind_varchar(symbol)
+        .execute()
+        .context("Failed to query first tick timestamp for series")?;
     let mut result = None;
     while let Some(batch) = cursor
         .next_batch()
@@ -195,16 +209,18 @@ fn read_timestamp_scalar(db: &QuestDb, sql: &str) -> Result<Option<i64>> {
     Ok(result)
 }
 
-pub fn read_cursor_ms(db: &QuestDb, timeframe: &str) -> Result<Option<u64>> {
+pub fn read_cursor_ms(db: &QuestDb, timeframe: &str, state_key: &str) -> Result<Option<u64>> {
     let table = state_table_name(timeframe);
     let mut reader = db
         .borrow_reader()
         .context("Failed to open QuestDB cursor reader")?;
     let mut cursor = reader
-        .execute(format!(
+        .prepare(format!(
             "SELECT cursor_ms FROM {table} \
-             WHERE state_key = 'minute-cursor' ORDER BY time DESC LIMIT 1"
+             WHERE state_key = cast($1 as symbol) ORDER BY time DESC LIMIT 1"
         ))
+        .bind_varchar(state_key)
+        .execute()
         .context("Failed to query aggregator cursor")?;
     let mut result = None;
     while let Some(batch) = cursor
@@ -225,7 +241,16 @@ pub fn read_cursor_ms(db: &QuestDb, timeframe: &str) -> Result<Option<u64>> {
     Ok(result)
 }
 
-pub fn persist_cursor(db: &QuestDb, timeframe: &str, next_minute_ms: u64) -> Result<()> {
+pub fn read_legacy_cursor_ms(db: &QuestDb, timeframe: &str) -> Result<Option<u64>> {
+    read_cursor_ms(db, timeframe, "minute-cursor")
+}
+
+pub fn persist_cursor(
+    db: &QuestDb,
+    timeframe: &str,
+    state_key: &str,
+    next_minute_ms: u64,
+) -> Result<()> {
     let cursor_time_us = next_minute_ms
         .checked_mul(1_000)
         .context("Aggregator cursor timestamp overflows")?;
@@ -238,7 +263,7 @@ pub fn persist_cursor(db: &QuestDb, timeframe: &str, next_minute_ms: u64) -> Res
     let table = state_table_name(timeframe);
     buffer
         .table(table.as_str())?
-        .symbol("state_key", STATE_KEY)?
+        .symbol("state_key", state_key)?
         .column_i64("cursor_ms", i64::try_from(next_minute_ms)?)?
         .at(TimestampMicros::new(cursor_time_us))?;
     sender
@@ -283,6 +308,8 @@ pub fn outbox_event_exists(
     timeframe: &str,
     time_us: i64,
     event_id: &str,
+    source: &str,
+    symbol: &str,
 ) -> Result<bool> {
     let table = event_table_name(timeframe);
     let mut reader = db
@@ -290,10 +317,14 @@ pub fn outbox_event_exists(
         .context("Failed to open QuestDB outbox lookup reader")?;
     let mut cursor = reader
         .prepare(format!(
-            "SELECT event_id FROM {table} WHERE time = $1 AND event_id = $2 LIMIT 1"
+            "SELECT event_id FROM {table} \
+             WHERE time = $1 AND event_id = $2 \
+             AND source = cast($3 as symbol) AND symbol = cast($4 as symbol) LIMIT 1"
         ))
         .bind_timestamp_micros(time_us)
         .bind_varchar(event_id)
+        .bind_varchar(source)
+        .bind_varchar(symbol)
         .execute()
         .context("Failed to check for an existing bar outbox event")?;
     while let Some(batch) = cursor
@@ -307,16 +338,26 @@ pub fn outbox_event_exists(
     Ok(false)
 }
 
-pub fn pending_events(db: &QuestDb, timeframe: &str) -> Result<Vec<PendingEvent>> {
+pub fn pending_events(
+    db: &QuestDb,
+    timeframe: &str,
+    source: &str,
+    symbol: &str,
+) -> Result<Vec<PendingEvent>> {
     let table = event_table_name(timeframe);
     let mut reader = db
         .borrow_reader()
         .context("Failed to open QuestDB event outbox reader")?;
     let mut cursor = reader
-        .execute(format!(
+        .prepare(format!(
             "SELECT time, event_id, source, symbol, revision \
-             FROM {table} WHERE published = false ORDER BY time, event_id"
+             FROM {table} WHERE published = false \
+             AND source = cast($1 as symbol) AND symbol = cast($2 as symbol) \
+             ORDER BY time, event_id"
         ))
+        .bind_varchar(source)
+        .bind_varchar(symbol)
+        .execute()
         .context("Failed to query pending bar events")?;
     let mut events = Vec::new();
     while let Some(batch) = cursor
@@ -405,7 +446,7 @@ fn state_table_name(timeframe: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{CREATE_SCHEMA, event_table_name, state_table_name};
+    use super::{CREATE_SCHEMA, cursor_state_key, event_table_name, state_table_name};
 
     #[test]
     fn each_timeframe_gets_separate_persistence_tables() {
@@ -420,5 +461,21 @@ mod tests {
     fn questdb_schema_does_not_create_final_bar_tables() {
         assert!(!CREATE_SCHEMA.contains("{bars_table}"));
         assert!(!CREATE_SCHEMA.contains("CREATE TABLE IF NOT EXISTS bars_"));
+    }
+
+    #[test]
+    fn cursor_keys_are_scoped_to_the_source_and_symbol() {
+        assert_eq!(
+            cursor_state_key("binance", "BTCUSDT"),
+            "cursor:binance:BTCUSDT"
+        );
+        assert_ne!(
+            cursor_state_key("binance", "BTCUSDT"),
+            cursor_state_key("dydx", "BTCUSDT")
+        );
+        assert_ne!(
+            cursor_state_key("binance", "BTCUSDT"),
+            cursor_state_key("binance", "ETHUSDT")
+        );
     }
 }

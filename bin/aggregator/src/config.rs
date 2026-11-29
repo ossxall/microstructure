@@ -13,6 +13,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+use aggregator::bar_store::{series_store_path, timeframe_store_path};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::{
     env,
@@ -30,6 +31,8 @@ const DEFAULT_LIVE_POLL_INTERVAL_MS: u64 = 1_000;
 pub struct Config {
     pub pulsar_url: String,
     pub pulsar_namespace: String,
+    pub source: String,
+    pub symbol: String,
     pub timeframe: String,
     pub timeframe_ms: u64,
     pub questdb_connect: String,
@@ -37,6 +40,7 @@ pub struct Config {
     pub questdb_max_buf_size_bytes: usize,
     pub questdb_sf_max_segment_bytes: u64,
     pub bar_store_dir: PathBuf,
+    pub legacy_bar_store_dir: PathBuf,
     pub bar_store_segment_bytes: u64,
     pub id_registry_path: PathBuf,
     pub poll_interval_seconds: u64,
@@ -60,17 +64,24 @@ impl Config {
                 timeframe
             )
         })?;
-        let questdb_sf_dir = timeframe_path(
-            resolve_path("QUESTDB_SF_DIR", "./data/questdb-sf"),
+        let source = read("AGGREGATOR_SOURCE", "");
+        let symbol = read("AGGREGATOR_SYMBOL", "");
+        let bar_store_base = resolve_path("AGGREGATOR_BAR_STORE_DIR", "./data/bars");
+        let registry_base = resolve_path("AGGREGATOR_ID_REGISTRY", "./data/ids.json");
+        let questdb_sf_dir = series_store_path(
+            &resolve_path("QUESTDB_SF_DIR", "./data/questdb-sf"),
             &timeframe,
-        );
-        let bar_store_dir = timeframe_path(
-            resolve_path("AGGREGATOR_BAR_STORE_DIR", "./data/bars"),
-            &timeframe,
-        );
+            &source,
+            &symbol,
+        )?;
+        let bar_store_dir = series_store_path(&bar_store_base, &timeframe, &source, &symbol)?;
+        let legacy_bar_store_dir = timeframe_store_path(&bar_store_base, &timeframe);
+        let id_registry_path = registry_path(registry_base, &timeframe);
         let config = Self {
             pulsar_url: read("PULSAR_URL", "pulsar://localhost:6650"),
             pulsar_namespace: read("PULSAR_NAMESPACE", "persistent://public/default"),
+            source,
+            symbol,
             timeframe,
             timeframe_ms,
             questdb_connect: read("QUESTDB_CONNECT", "ws::addr=localhost:9000"),
@@ -84,11 +95,12 @@ impl Config {
                 DEFAULT_QUESTDB_SF_MAX_SEGMENT_BYTES,
             )?,
             bar_store_dir,
+            legacy_bar_store_dir,
             bar_store_segment_bytes: read_parse(
                 "AGGREGATOR_BAR_SEGMENT_BYTES",
                 DEFAULT_BAR_STORE_SEGMENT_BYTES,
             )?,
-            id_registry_path: resolve_path("AGGREGATOR_ID_REGISTRY", "./data/ids.json"),
+            id_registry_path,
             poll_interval_seconds: read_parse("POLL_INTERVAL_SECONDS", 60)?,
             live_poll_interval_ms: read_parse(
                 "LIVE_POLL_INTERVAL_MS",
@@ -103,6 +115,12 @@ impl Config {
         }
         if config.pulsar_namespace.trim().is_empty() {
             bail!("PULSAR_NAMESPACE cannot be empty");
+        }
+        if !is_topic_segment(&config.source) {
+            bail!("AGGREGATOR_SOURCE must be a non-empty topic segment");
+        }
+        if !is_topic_segment(&config.symbol) {
+            bail!("AGGREGATOR_SYMBOL must be a non-empty topic segment");
         }
         if config.poll_interval_seconds == 0 {
             bail!("POLL_INTERVAL_SECONDS must be greater than zero");
@@ -194,11 +212,10 @@ fn resolve_path(name: &str, default: &str) -> PathBuf {
     }
 }
 
-fn timeframe_path(path: PathBuf, timeframe: &str) -> PathBuf {
+fn registry_path(path: PathBuf, timeframe: &str) -> PathBuf {
     if timeframe == "1m" {
         return path;
     }
-
     let Some(file_name) = path.file_stem().and_then(|stem| stem.to_str()) else {
         return path;
     };
@@ -207,6 +224,13 @@ fn timeframe_path(path: PathBuf, timeframe: &str) -> PathBuf {
         None => format!("{file_name}-{timeframe}"),
     };
     path.with_file_name(timeframe_name)
+}
+
+fn is_topic_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 fn read(name: &str, default: &str) -> String {
@@ -231,31 +255,8 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{timeframe_duration_ms, timeframe_path};
+    use super::{is_topic_segment, registry_path, timeframe_duration_ms};
     use std::path::PathBuf;
-
-    #[test]
-    fn keeps_the_1m_paths_and_separates_other_timeframes() {
-        let registry = PathBuf::from("/data/ids.json");
-        let store_and_forward = PathBuf::from("/data/questdb-sf");
-
-        assert_eq!(
-            timeframe_path(registry.clone(), "1m"),
-            PathBuf::from("/data/ids.json")
-        );
-        assert_eq!(
-            timeframe_path(registry, "5m"),
-            PathBuf::from("/data/ids-5m.json")
-        );
-        assert_eq!(
-            timeframe_path(store_and_forward, "5m"),
-            PathBuf::from("/data/questdb-sf-5m")
-        );
-        assert_eq!(
-            timeframe_path(PathBuf::from("/data/bars"), "5m"),
-            PathBuf::from("/data/bars-5m")
-        );
-    }
 
     #[test]
     fn supports_the_timeframes_exposed_by_the_market_server() {
@@ -267,5 +268,30 @@ mod tests {
         assert_eq!(timeframe_duration_ms("4h"), Some(14_400_000));
         assert_eq!(timeframe_duration_ms("1d"), Some(86_400_000));
         assert_eq!(timeframe_duration_ms("2m"), None);
+    }
+
+    #[test]
+    fn registry_paths_are_shared_by_series_within_each_timeframe() {
+        assert_eq!(
+            registry_path(PathBuf::from("/data/ids.json"), "1m"),
+            PathBuf::from("/data/ids.json")
+        );
+    }
+
+    #[test]
+    fn owner_values_must_be_safe_topic_and_store_path_segments() {
+        assert!(is_topic_segment("binance"));
+        assert!(is_topic_segment("BTC-USD_1"));
+        assert!(!is_topic_segment(""));
+        assert!(!is_topic_segment("../BTC"));
+        assert!(!is_topic_segment("BTC/USD"));
+    }
+
+    #[test]
+    fn registry_paths_are_isolated_by_timeframe() {
+        assert_eq!(
+            registry_path(PathBuf::from("/data/ids.json"), "5m"),
+            PathBuf::from("/data/ids-5m.json")
+        );
     }
 }

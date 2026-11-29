@@ -88,7 +88,7 @@ async fn main() -> Result<()> {
         })
         .transpose()?
         .unwrap_or(DEFAULT_BAR_STORE_SEGMENT_BYTES);
-    let mut bar_stores = BTreeMap::new();
+    let mut legacy_bar_stores = BTreeMap::new();
     for timeframe in server::market::SUPPORTED_TIMEFRAMES {
         let directory = server::market::bar_store_path(&bar_store_base, timeframe);
         let store = BarStore::open_read_only(&directory, segment_bytes)
@@ -99,13 +99,15 @@ async fn main() -> Result<()> {
             bars = store.len(),
             "Opened read-only Bar history store"
         );
-        bar_stores.insert(timeframe.to_string(), Arc::new(store));
+        legacy_bar_stores.insert(timeframe.to_string(), Arc::new(store));
     }
     let state: AppState = AppState::new(
         Arc::new(questdb),
         pulsar,
         pulsar_namespace.trim().trim_end_matches('/').to_string(),
-        bar_stores,
+        bar_store_base,
+        segment_bytes,
+        legacy_bar_stores,
     );
 
     start_http_server(state).await;

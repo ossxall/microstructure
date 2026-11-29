@@ -1,10 +1,11 @@
 # Lógica y estructura del Aggregator
 
 Este documento describe la lógica actual de `bin/aggregator` y el contrato JSON
-versión 4 de `Bar`, serializado por `src/model.rs`. Cada proceso trabaja con un
-timeframe configurado; el mismo esquema se usa para todos ellos. Las barras se
-persisten únicamente en el BarStore local append-only y se incluyen en `data` de
-los eventos enviados a Pulsar. QuestDB conserva ticks, cursor y metadatos del
+versión 4 de `Bar`, serializado por `src/model.rs`. Cada proceso es dueño de un
+único `(source, symbol, timeframe)` y consulta solo esa serie. Varias instancias
+pueden trabajar en paralelo si sus tuplas son distintas. Las barras se persisten
+en un BarStore append-only por serie y se incluyen en `data` de los eventos
+enviados a Pulsar. QuestDB conserva ticks, cursores por serie y metadatos del
 outbox; las filas nuevas del outbox no contienen el payload de la barra.
 
 La versión 4 no es compatible en el wire format con la versión 3: añade
@@ -28,9 +29,9 @@ como cadenas decimales, renombró `returns` a `price_changes` y agregó
 - `src/bar_store.rs`: persiste y recupera las barras finales desde segmentos
   locales append-only.
 - `src/registry.rs`: asigna IDs numéricos estables a fuentes y símbolos y los
-  guarda en un archivo JSON por timeframe.
+  guarda en un archivo JSON por serie.
 - `src/config.rs`: carga `.env.dev` y variables de entorno, valida opciones y
-  resuelve duración y rutas específicas del timeframe.
+  requiere el source/symbol propietario y resuelve duración y rutas por serie.
 
 El runtime usa Tokio para coordinar el sondeo final, el sondeo live y el cierre
 ordenado de productores Pulsar. Las operaciones síncronas de QuestDB se ejecutan
@@ -42,13 +43,12 @@ vida del proceso.
 
 ```mermaid
 flowchart TD
-    A["ticks en QuestDB"] --> B["Sondeo del timeframe"]
+    A["ticks en QuestDB"] --> B["Filtrar source + symbol + timeframe"]
     B --> C["Calcular ventanas cerradas<br/>y horizonte de reproceso"]
     C --> D["Leer ticks de [inicio, fin)"]
     D --> E{"¿Hay ticks?"}
     E -- No --> K["Avanzar y persistir cursor"]
-    E -- Sí --> F["Agrupar por source y symbol"]
-    F --> G["Ordenar, validar y construir Bar"]
+    E -- Sí --> G["Ordenar, validar y construir Bar"]
     G --> H{"¿Cambió la Bar<br/>respecto al BarStore?"}
     H -- Sí --> I["Guardar Bar en BarStore"]
     H -- No --> J["Conservar revisión"]
@@ -61,9 +61,10 @@ flowchart TD
     O --> K
 ```
 
-Al arrancar, el servicio despacha primero eventos pendientes para recuperar
-trabajo de una ejecución anterior. El cursor de QuestDB indica la siguiente
-ventana por procesar; si todavía no existe, se inicializa desde el primer tick.
+Al arrancar, el servicio despacha primero los eventos pendientes de su serie para
+recuperar trabajo de una ejecución anterior. El cursor de QuestDB está identificado
+por source/symbol dentro de la tabla de su timeframe; si todavía no existe, se
+inicializa desde el primer tick de esa serie.
 Cada ciclo recorre ventanas cerradas hasta el límite de lateness permitido y
 vuelve a examinar las ventanas dentro de `REPROCESS_MINUTES` (redondeadas a
 ventanas completas, con al menos la última ventana cerrada). Esto permite
@@ -77,8 +78,8 @@ sondeo; las barras finales y sus eventos pendientes se pueden recuperar desde
 el BarStore local y los metadatos del outbox en QuestDB.
 
 Las ventanas son UTC y semiabiertas: `[inicio, fin)`. Una ventana sin ticks no
-genera barras, pero sí puede avanzar el cursor. Una ventana con datos se divide
-por `(source, symbol)`; cada grupo produce una barra independiente.
+genera barras, pero sí puede avanzar el cursor. Como la consulta ya filtra por el
+ownership configurado, cada ventana con datos produce una sola barra.
 
 ### Revisiones, almacenamiento y entrega
 
@@ -100,24 +101,33 @@ así que puede haber duplicados si el proceso cae después de publicar y antes d
 registrar la confirmación. Los consumidores deben hacer idempotencia con
 `event_id`. El BarStore debe permanecer en almacenamiento persistente para poder
 reconstruir eventos pendientes.
+Durante la migración desde el layout compartido anterior, el agregador abre el
+BarStore antiguo en modo de solo lectura para reconstruir eventos pendientes y
+conservar revisiones; copia barras al store nuevo por serie al volver a
+procesarlas. El servidor combina ambos stores para no perder el historial.
 
 Los topics se enrutan por fuente, símbolo y timeframe:
 `{PULSAR_NAMESPACE}/bars-{source}-{symbol}-{timeframe}`. Cada segmento de
 fuente, símbolo y timeframe solo puede contener caracteres ASCII alfanuméricos,
 guion o guion bajo; el agregador rechaza valores que no cumplan esa regla.
 
-Cada timeframe aísla su cursor, outbox, registro de IDs y BarStore. Para `1m` se
-conservan los nombres históricos `bar_events` y `aggregator_state`; los demás
-timeframes usan nombres con sufijo, por ejemplo `bar_events_5m` y
-`aggregator_state_5m`. Las tablas `bars_*` antiguas no se consultan ni actualizan
-y no se eliminan automáticamente. Debe ejecutarse una sola instancia activa por
-timeframe y base de datos.
+Las tablas de estado, outbox y registro de IDs se comparten por timeframe. Los
+cursores usan una clave `source/symbol`, las consultas y confirmaciones del
+outbox se filtran por esa misma serie, y los BarStores y directorios
+store-and-forward se aíslan por `(source, symbol, timeframe)`. El registro de IDs
+usa un bloqueo de archivo del sistema operativo al asignar IDs para que varios
+workers del mismo timeframe no creen IDs duplicados. Para `1m` se conservan los nombres
+históricos `bar_events` y `aggregator_state`; otros timeframes usan sufijos, como
+`bar_events_5m` y `aggregator_state_5m`. Las tablas `bars_*` antiguas no se
+consultan ni actualizan ni se eliminan automáticamente. Solo puede haber una
+instancia activa por tupla: las instancias con el mismo timeframe pero distinta
+fuente o símbolo no compiten por el cursor ni por el BarStore.
 
 ### Eventos de barras live
 
 Además del ciclo de ventanas cerradas, el servicio sondea la ventana UTC activa
-cada `LIVE_POLL_INTERVAL_MS` (1000 ms por defecto). Agrupa los ticks disponibles
-por `(source, symbol)` y reutiliza `build_bar_for_timeframe`, por lo que `data`
+de la serie cada `LIVE_POLL_INTERVAL_MS` (1000 ms por defecto). Reutiliza
+`build_bar_for_timeframe`, por lo que `data`
 contiene el esquema completo v4, incluidas todas las secciones y `raw_ticks`;
 no se emite una estructura parcial. Solo se publica una nueva instantánea si su
 JSON cambió desde el sondeo anterior. Las ventanas sin ticks no generan eventos.
@@ -380,8 +390,8 @@ Bar
   `u64`. El parser de Rust admite un signo `+` inicial (por ejemplo, `"+5"` se
   parsea como 5); se conserva el texto original y se usa para desempatar IDs con
   igual valor numérico.
-- `source_id` y `symbol_id` proceden de registros persistentes separados, en
-  rutas específicas del timeframe derivadas de `AGGREGATOR_ID_REGISTRY`; se
+- `source_id` y `symbol_id` proceden de un registro persistente compartido por
+  timeframe, en una ruta derivada de `AGGREGATOR_ID_REGISTRY`; se
   asigna el primer ID positivo disponible. Hay que conservar el registro para
   mantener estables los mapeos. `aggregation_level=1` significa agregación
   directa desde ticks; `price_scale` y `quantity_scale` son exponentes decimales

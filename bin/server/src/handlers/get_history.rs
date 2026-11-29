@@ -2,9 +2,10 @@ use anyhow::{Context, Result as AnyResult};
 use axum::{Json, extract::State, http::StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 use crate::{
-    market::{DEFAULT_TIMEFRAME, is_supported_timeframe},
+    market::{DEFAULT_TIMEFRAME, is_supported_timeframe, is_topic_segment},
     state::AppState,
 };
 
@@ -37,6 +38,12 @@ pub async fn handler(
             "source and symbol must not be empty".to_string(),
         ));
     }
+    if !is_topic_segment(&request.source) || !is_topic_segment(&request.symbol) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "source and symbol must be alphanumeric topic segments".to_string(),
+        ));
+    }
     if !is_supported_timeframe(&request.timeframe) {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -50,17 +57,27 @@ pub async fn handler(
         )
     })?;
 
-    let bar_store = state.bar_stores.get(&request.timeframe).cloned().ok_or((
-        StatusCode::BAD_REQUEST,
-        "no Bar store is configured for this timeframe".to_string(),
-    ))?;
+    let bar_stores = state
+        .bar_stores_for_series(&request.timeframe, &request.source, &request.symbol)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     let source = request.source;
     let symbol = request.symbol;
     let timeframe = request.timeframe;
     let include_raw_ticks = request.include_raw_ticks;
     let history = tokio::task::spawn_blocking(move || {
-        bar_store.refresh()?;
-        let bars = bar_store.read_last_n(&source, &symbol, &timeframe, limit)?;
+        let mut bars_by_time = BTreeMap::<u64, aggregator::model::Bar>::new();
+        for bar_store in bar_stores {
+            bar_store.refresh()?;
+            for bar in bar_store.read_last_n(&source, &symbol, &timeframe, limit)? {
+                match bars_by_time.get(&bar.timestamp) {
+                    Some(previous) if previous.revision > bar.revision => {}
+                    _ => {
+                        bars_by_time.insert(bar.timestamp, bar);
+                    }
+                }
+            }
+        }
+        let bars = bars_by_time.into_values().rev().take(limit).collect();
         serialize_history(bars, include_raw_ticks)
     })
     .await
