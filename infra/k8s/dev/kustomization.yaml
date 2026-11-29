@@ -5,6 +5,8 @@ resources:
   - ../base
   - ../base/aggregators
   - aggregator-storage.yaml
+  - aggregator-binance-btcusdt-5m-deployment.yaml
+  - aggregator-hyperliquid-btc-5m-deployment.yaml
   - merger.yaml
 configMapGenerator:
   - name: merger-config
@@ -28,6 +30,12 @@ configMapGenerator:
   - name: aggregator-hyperliquid-btc-1m-config
     files:
       - config.yaml=aggregator-hyperliquid-btc-1m.yaml
+  - name: aggregator-binance-btcusdt-5m-config
+    files:
+      - config.yaml=aggregator-binance-btcusdt-5m.yaml
+  - name: aggregator-hyperliquid-btc-5m-config
+    files:
+      - config.yaml=aggregator-hyperliquid-btc-5m.yaml
 patches:
   - target:
       kind: Deployment
