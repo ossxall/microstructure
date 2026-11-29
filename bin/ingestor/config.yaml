@@ -1,8 +1,0 @@
-# This service uses no credentials; keep broker access restricted by network policy.
-environment: development
-source: binance
-symbols:
-  - BTCUSDT
-  - ADAUSDT
-pulsar_url: pulsar://localhost:6650
-health_addr: "127.0.0.1:8081"

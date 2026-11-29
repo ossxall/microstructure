@@ -50,8 +50,7 @@ impl Config {
         let app_env = app_env.trim().to_ascii_lowercase();
         let (config_file, expected_environment) = match app_env.as_str() {
             "dev" => ("config.dev.yaml", "development"),
-            "prod" => ("config.prod.yaml", "production"),
-            _ => bail!("APP_ENV must be 'dev' or 'prod', got {app_env:?}"),
+            _ => bail!("APP_ENV must be 'dev', got {app_env:?}"),
         };
         let config_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(config_file);
         Self::from_path(&config_path, Some(expected_environment))
@@ -255,18 +254,18 @@ health_addr: "127.0.0.1:8081"
     }
 
     #[test]
-    fn checked_in_config_file_is_valid() {
+    fn local_config_file_is_valid() {
         let dev = Config::from_file_for("dev").unwrap();
         assert_eq!(dev.environment, "development");
-        let prod = Config::from_file_for("prod").unwrap();
-        assert_eq!(prod.environment, "production");
+        assert!(Config::from_file_for("prod").is_err());
         assert!(Config::from_file_for("staging").is_err());
         assert!(Config::from_file_for("development").is_err());
     }
 
     #[test]
     fn explicit_config_path_accepts_production_config() {
-        let config_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.prod.yaml");
+        let config_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../infra/k8s/prod/ingestor-binance.yaml");
         let config = Config::from_path(&config_path, None).unwrap();
         assert_eq!(config.environment, "production");
     }

@@ -8,7 +8,7 @@ WORKDIR /app
 
 COPY bin/ingestor/Cargo.toml bin/ingestor/Cargo.lock /app/bin/ingestor/
 COPY bin/ingestor/src /app/bin/ingestor/src
-COPY bin/ingestor/config.dev.yaml bin/ingestor/config.prod.yaml /app/bin/ingestor/
+COPY bin/ingestor/config.dev.yaml /app/bin/ingestor/
 
 RUN cargo build --release --locked --manifest-path /app/bin/ingestor/Cargo.toml
 
@@ -22,12 +22,12 @@ RUN apt-get update \
 
 WORKDIR /app
 
-# Config::from_file() uses the compile-time CARGO_MANIFEST_DIR. Include both
-# environment configs there; Compose may bind-mount an updated config over them.
+# Config::from_file() uses the compile-time CARGO_MANIFEST_DIR. Include the
+# default local config; Kubernetes supplies its config through INGESTOR_CONFIG_PATH.
 COPY --from=builder --chown=10001:10001 \
     /app/bin/ingestor/target/release/ingestor /app/bin/ingestor/ingestor
 COPY --from=builder --chown=10001:10001 \
-    /app/bin/ingestor/config.dev.yaml /app/bin/ingestor/config.prod.yaml /app/bin/ingestor/
+    /app/bin/ingestor/config.dev.yaml /app/bin/ingestor/
 
 USER 10001:10001
 

@@ -3,9 +3,9 @@
 Connects to a market-data WebSocket, normalizes trades to `Tick`, batches them,
 and publishes each symbol's batch to Apache Pulsar.
 
-Runtime configuration is selected by `APP_ENV`: `dev` loads
-`bin/ingestor/config.dev.yaml`, and `prod` loads
-`bin/ingestor/config.prod.yaml`. It defaults to `dev` when unset:
+Local runs load `bin/ingestor/config.dev.yaml`; `APP_ENV` defaults to `dev`.
+Production runs on Kubernetes and load the per-source configuration from the
+`infra/k8s/prod` overlay:
 
 ```sh
 cargo run --manifest-path bin/ingestor/Cargo.toml
@@ -19,9 +19,8 @@ INGESTOR_CONFIG_PATH=/etc/ingestor/config.yaml \
   cargo run --manifest-path bin/ingestor/Cargo.toml
 ```
 
-Set `APP_ENV=prod` to run the production config locally. `INGESTOR_HEALTH_PORT`
-overrides the endpoint server port while preserving the bind IP from the YAML;
-it defaults to the configured port:
+`INGESTOR_HEALTH_PORT` overrides the endpoint server port while preserving the
+bind IP from the YAML; it defaults to the configured port:
 
 ```sh
 INGESTOR_HEALTH_PORT=9090 cargo run --manifest-path bin/ingestor/Cargo.toml
@@ -35,15 +34,9 @@ docker compose -f infra/local/infra.yaml up -d
 cargo run --manifest-path bin/ingestor/Cargo.toml
 ```
 
-The dev Compose service also expects this infrastructure to be running. It uses
-host networking to reach the broker published by `infra/local/infra.yaml`. Avoid
-running the Compose `ingestor` service at the same time as `cargo run`; both use
-the same `INGESTOR_HEALTH_PORT` by default.
-
 Edit the selected YAML fields `environment`, `source`, `symbols`, `pulsar_url`,
 and `health_addr` directly. `symbols` is a YAML list, not a comma-separated
-string. The dev file uses the local Pulsar broker; the prod file has an example
-broker hostname that must be replaced.
+string. The dev file uses the local Pulsar broker.
 
 ## Kubernetes: independent source deployments
 
@@ -138,42 +131,6 @@ The topic URI identifies where messages are published. It is not the broker
 connection address, which is set in `pulsar_url` (for example,
 `pulsar://localhost:6650`).
 
-## Docker Compose deployment
-
-The root `compose.yaml` selects `compose.dev.yaml` or `compose.prod.yaml` from
-`APP_ENV` (defaults to `dev`). `infra/local/infra.yaml` remains a separate
-Compose project.
-
-For development, start `infra/local/infra.yaml` separately, then run one
-ingestor replica using `bin/ingestor/config.dev.yaml`:
-
-```sh
-docker compose -f infra/local/infra.yaml up -d
-APP_ENV=dev INGESTOR_HEALTH_PORT=8081 docker compose up -d --build
-```
-
-The development ingestor uses host networking because the local Pulsar broker
-advertises `localhost`. This mode is intended for Linux development hosts.
-
-Production runs two ingestor replicas using `bin/ingestor/config.prod.yaml`:
-
-```sh
-# Edit config.prod.yaml, including the real pulsar_url.
-APP_ENV=prod INGESTOR_HEALTH_PORT=8081 docker compose up -d --build
-```
-
-The production config is mounted read-only at the compile-time manifest path
-used by `Config::from_file()`. Keep `health_addr` bound to `0.0.0.0` for the
-container health check; the YAML port is just the default. The health endpoint
-is exposed only to the Compose network, not published on the host. Pulsar is
-external to the production Compose file, so its address must be reachable from
-the container; `localhost` refers to the ingestor container itself. Compose
-allows 40 seconds for graceful shutdown/drain.
-
-Set `INGESTOR_HEALTH_PORT` to change the listening port in either mode; Compose
-uses the same value for its health check and, in production, the exposed
-container port.
-
 Messages use MessagePack and contain a batch with the `Tick` fields in this
 order: `source`, `symbol`, `id`, `time`, `price`, `qty`, `is_buyer_maker`,
 `time_us`. `time` is retained as epoch milliseconds for rolling compatibility;
@@ -184,8 +141,9 @@ merger before updated ingestors. The new merger accepts older messages without
 
 ## Production operation
 
-- Set `environment: production` and `pulsar_url: pulsar+ssl://...` in
-  `config.prod.yaml`. This service does not configure broker credentials.
+- Kubernetes production configs in `infra/k8s/prod` set
+  `environment: production` and must use `pulsar+ssl://...`. This service does
+  not configure broker credentials.
 - `symbols` must contain 1–1024 unique symbols. Binance symbols use uppercase
   ASCII letters and digits; dYdX symbols may also contain single hyphens.
   Binance subscriptions are sent in one request; dYdX subscriptions are paced
