@@ -11,4 +11,4 @@ bar_store_segment_bytes: 268435456
 poll_interval_seconds: 60
 live_poll_interval_ms: 1000
 allowed_lateness_seconds: 5
-reprocess_minutes: 5
+reprocess_minutes: 120
