@@ -6,6 +6,7 @@ resources:
   - ../base/aggregators
   - aggregator-storage.yaml
   - merger.yaml
+  - server-pdb.yaml
 configMapGenerator:
   - name: ingestor-binance-config
     files:
@@ -23,6 +24,9 @@ configMapGenerator:
     files:
       - config.yaml=aggregator-dydx-btc-usd-1m.yaml
 images:
+  - name: microstructure/server
+    newName: registry.example.com/microstructure/server
+    newTag: "0.1.0"
   - name: microstructure/merger
     newName: registry.example.com/microstructure/merger
     newTag: "0.1.0"
@@ -30,3 +34,30 @@ images:
     newName: registry.example.com/microstructure/ingestor
   - name: microstructure/aggregator
     newName: registry.example.com/microstructure/aggregator
+patches:
+  - target:
+      kind: Deployment
+      name: server
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: server
+      spec:
+        replicas: 2
+        template:
+          spec:
+            topologySpreadConstraints:
+              - maxSkew: 1
+                topologyKey: kubernetes.io/hostname
+                whenUnsatisfiable: ScheduleAnyway
+                labelSelector:
+                  matchLabels:
+                    app: server
+            containers:
+              - name: server
+                env:
+                  - name: QUESTDB_CONNECT
+                    value: wss::addr=questdb.example.net:9000
+                  - name: PULSAR_URL
+                    value: pulsar+ssl://pulsar.example.net:6651

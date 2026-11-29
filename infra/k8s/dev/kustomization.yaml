@@ -29,6 +29,24 @@ configMapGenerator:
 patches:
   - target:
       kind: Deployment
+      name: server
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: server
+      spec:
+        template:
+          spec:
+            containers:
+              - name: server
+                env:
+                  - name: QUESTDB_CONNECT
+                    value: ws::addr=questdb:9000
+                  - name: PULSAR_URL
+                    value: pulsar://pulsar:6650
+  - target:
+      kind: Deployment
       name: aggregator-binance-adausdt-1m
     patch: |-
       apiVersion: apps/v1

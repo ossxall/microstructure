@@ -20,3 +20,17 @@ Run with:
 ```sh
 cargo run --manifest-path bin/server/Cargo.toml
 ```
+
+## Kubernetes
+
+Build the container from the repository root with
+`docker build -f bin/server/Dockerfile -t microstructure/server:latest .`.
+The Kustomize base deploys a ClusterIP Service on port `3001` and a server
+Deployment. Both the dev and prod overlays mount the `aggregator-data` RWX
+volume read-only at `/data`, shared with the aggregator workers.
+
+Apply an overlay with `kubectl apply -k infra/k8s/dev` or
+`kubectl apply -k infra/k8s/prod`. Dev connects to the in-cluster QuestDB and
+Pulsar services. Production uses example external QuestDB and Pulsar addresses
+in `infra/k8s/prod/kustomization.yaml`; replace those and the server image
+registry/tag with values for the target cluster before deploying.
