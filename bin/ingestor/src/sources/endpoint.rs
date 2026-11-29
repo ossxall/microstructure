@@ -46,11 +46,7 @@ pub async fn prepare_source_endpoint(
                 .map(str::trim)
                 .filter(|s: &&str| !s.is_empty())
             {
-                let subscribe: serde_json::Value = serde_json::json!({
-                    "type": "subscribe",
-                    "channel": "v4_trades",
-                    "id": symbol
-                });
+                let subscribe = dydx_trade_subscription(symbol);
 
                 write
                     .send(Message::Text(subscribe.to_string().into()))
@@ -82,6 +78,15 @@ pub async fn prepare_source_endpoint(
     }
 
     Ok(())
+}
+
+fn dydx_trade_subscription(symbol: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "subscribe",
+        "channel": "v4_trades",
+        "id": symbol,
+        "batched": false
+    })
 }
 
 /// Returns the symbol whose subscription has been acknowledged, if this is an
@@ -120,7 +125,7 @@ pub fn parse_source_trade(source: &str, text: &str) -> Result<Vec<Tick>> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_subscription_ack;
+    use super::{dydx_trade_subscription, parse_subscription_ack};
 
     #[test]
     fn recognizes_subscription_acknowledgements() {
@@ -139,5 +144,15 @@ mod tests {
             parse_subscription_ack("dydx", r#"{"type":"error","message":"bad symbol"}"#),
             None
         );
+    }
+
+    #[test]
+    fn dydx_trade_subscriptions_disable_batching() {
+        let message = dydx_trade_subscription("BTC-USD");
+
+        assert_eq!(message["type"], "subscribe");
+        assert_eq!(message["channel"], "v4_trades");
+        assert_eq!(message["id"], "BTC-USD");
+        assert_eq!(message["batched"], false);
     }
 }
