@@ -40,6 +40,24 @@ type ChartLayout = Vec<Chart>;
 const CHARTS_PER_PAGE: usize = 4;
 const MAX_CHART_PAGES: usize = 2;
 const MAX_CHARTS: usize = CHARTS_PER_PAGE * MAX_CHART_PAGES;
+const SOURCE_OPTIONS: [(&str, &str); 2] = [("Binance", "binance"), ("dYdX", "dydx")];
+const BINANCE_SYMBOLS: [&str; 4] = ["BTCUSDT", "ETHUSDT", "ADAUSDT", "SOLUSDT"];
+const DYDX_SYMBOLS: [&str; 1] = ["BTC-USD"];
+const TIMEFRAME_OPTIONS: [&str; 7] = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"];
+
+fn symbols_for_source(source: &str) -> &'static [&'static str] {
+    match source {
+        "dydx" => &DYDX_SYMBOLS,
+        _ => &BINANCE_SYMBOLS,
+    }
+}
+
+fn source_label(source: &str) -> &str {
+    SOURCE_OPTIONS
+        .iter()
+        .find_map(|(label, value)| (*value == source).then_some(*label))
+        .unwrap_or(source)
+}
 
 pub struct ChartApp {
     tabs: Vec<ChartTab>,
@@ -56,6 +74,10 @@ pub struct ChartApp {
     stop_loss_open: bool,
     stop_loss_percent: u32,
     stop_loss_copied_price: Option<String>,
+    initial_setup_open: bool,
+    initial_source: String,
+    initial_symbol: String,
+    initial_timeframe: String,
 }
 
 #[derive(Clone, Copy)]
@@ -105,6 +127,10 @@ impl ChartApp {
             stop_loss_open: false,
             stop_loss_percent: 1,
             stop_loss_copied_price: None,
+            initial_setup_open: true,
+            initial_source: "binance".to_string(),
+            initial_symbol: "BTCUSDT".to_string(),
+            initial_timeframe: "1m".to_string(),
         }
     }
 
@@ -121,18 +147,26 @@ impl ChartApp {
                 ui.horizontal(|ui| {
                     ui.menu_button(RichText::new("+").strong().color(LIME), |ui| {
                         ui.set_min_width(150.0);
-                        for symbol in ["BTCUSDT", "ETHUSDT", "ADAUSDT", "SOLUSDT"] {
-                            ui.menu_button(symbol, |ui| {
-                                for timeframe in ["1m", "5m", "15m", "30m", "1h", "4h", "1d"] {
-                                    if ui.button(timeframe).clicked() {
-                                        add_tab = Some((symbol.to_string(), timeframe.to_string()));
-                                    }
+                        for (source_label, source) in SOURCE_OPTIONS {
+                            ui.menu_button(source_label, |ui| {
+                                for symbol in symbols_for_source(source) {
+                                    ui.menu_button(*symbol, |ui| {
+                                        for timeframe in TIMEFRAME_OPTIONS {
+                                            if ui.button(timeframe).clicked() {
+                                                add_tab = Some((
+                                                    source.to_string(),
+                                                    (*symbol).to_string(),
+                                                    timeframe.to_string(),
+                                                ));
+                                            }
+                                        }
+                                    });
                                 }
                             });
                         }
                     })
                     .response
-                    .on_hover_text("Añadir símbolo y temporalidad");
+                    .on_hover_text("Añadir source, símbolo y temporalidad");
                     if ui
                         .selectable_label(self.info_bar_visible, "Info")
                         .on_hover_text("Mostrar u ocultar la barra de información")
@@ -156,8 +190,8 @@ impl ChartApp {
                                         .selectable_label(
                                             self.active_tab == index,
                                             RichText::new(format!(
-                                                "{}  {}",
-                                                tab.key.symbol, tab.key.timeframe
+                                                "{} · {}  {}",
+                                                tab.key.source, tab.key.symbol, tab.key.timeframe
                                             ))
                                             .small()
                                             .strong(),
@@ -197,26 +231,26 @@ impl ChartApp {
 
         if let Some(index) = close_tab {
             self.close_tab(index);
-        } else if let Some((symbol, timeframe)) = add_tab {
-            if let Some(index) = self
-                .tabs
-                .iter()
-                .position(|tab| tab.key.symbol == symbol && tab.key.timeframe == timeframe)
-            {
+        } else if let Some((source, symbol, timeframe)) = add_tab {
+            if let Some(index) = self.tabs.iter().position(|tab| {
+                tab.key.source == source
+                    && tab.key.symbol == symbol
+                    && tab.key.timeframe == timeframe
+            }) {
                 self.activate_tab(index);
             } else {
-                self.open_tab(symbol, timeframe);
+                self.open_tab(source, symbol, timeframe);
             }
         } else if let Some(index) = activate_tab {
             self.activate_tab(index);
         }
     }
 
-    fn open_tab(&mut self, symbol: String, timeframe: String) {
+    fn open_tab(&mut self, source: String, symbol: String, timeframe: String) {
         let feed_id = self.next_feed_id;
         self.next_feed_id += 1;
         let key = FeedKey {
-            source: "binance".to_string(),
+            source,
             symbol,
             timeframe,
         };
@@ -572,6 +606,86 @@ impl ChartApp {
             .info(Some(feed_label(&tab.key)), "Diálogo de Stop Loss abierto");
     }
 
+    fn show_initial_market_dialog(&mut self, ctx: &egui::Context) {
+        if !self.initial_setup_open {
+            return;
+        }
+
+        let mut selected_market = None;
+        egui::Modal::new(egui::Id::unique("native-ui-initial-market-dialog")).show(ctx, |ui| {
+            ui.set_min_width(340.0);
+            ui.heading(RichText::new("Selecciona el mercado").color(TEXT));
+            ui.label(
+                RichText::new("Elige source, símbolo y timeframe para cargar el primer chart.")
+                    .color(MUTED),
+            );
+            ui.add_space(8.0);
+
+            let previous_source = self.initial_source.clone();
+            egui::ComboBox::from_label("Source")
+                .selected_text(source_label(&self.initial_source))
+                .show_ui(ui, |ui| {
+                    for (label, source) in SOURCE_OPTIONS {
+                        ui.selectable_value(&mut self.initial_source, source.to_string(), label);
+                    }
+                });
+            if self.initial_source != previous_source {
+                self.initial_symbol = symbols_for_source(&self.initial_source)
+                    .first()
+                    .copied()
+                    .unwrap_or_default()
+                    .to_string();
+            }
+
+            egui::ComboBox::from_label("Symbol")
+                .selected_text(&self.initial_symbol)
+                .show_ui(ui, |ui| {
+                    for symbol in symbols_for_source(&self.initial_source) {
+                        ui.selectable_value(
+                            &mut self.initial_symbol,
+                            (*symbol).to_string(),
+                            *symbol,
+                        );
+                    }
+                });
+
+            egui::ComboBox::from_label("Timeframe")
+                .selected_text(&self.initial_timeframe)
+                .show_ui(ui, |ui| {
+                    for timeframe in TIMEFRAME_OPTIONS {
+                        ui.selectable_value(
+                            &mut self.initial_timeframe,
+                            timeframe.to_string(),
+                            timeframe,
+                        );
+                    }
+                });
+
+            ui.add_space(12.0);
+            if ui.button("Cargar chart").clicked() {
+                selected_market = Some((
+                    self.initial_source.clone(),
+                    self.initial_symbol.clone(),
+                    self.initial_timeframe.clone(),
+                ));
+            }
+        });
+
+        if let Some((source, symbol, timeframe)) = selected_market {
+            let key = FeedKey {
+                source: source.clone(),
+                symbol: symbol.clone(),
+                timeframe: timeframe.clone(),
+            };
+            self.initial_setup_open = false;
+            self.logger.info(
+                Some(feed_label(&key)),
+                "Selección inicial de mercado confirmada",
+            );
+            self.open_tab(source, symbol, timeframe);
+        }
+    }
+
     fn show_stop_loss_dialog(&mut self, ctx: &egui::Context) {
         if !self.stop_loss_open {
             return;
@@ -705,6 +819,7 @@ impl ChartApp {
 
         if info_bar_visible {
             ui.horizontal(|ui| {
+                ui.label(RichText::new(&tab.key.source).small().color(MUTED));
                 ui.heading(RichText::new(&tab.key.symbol).strong().color(TEXT));
                 ui.label(
                     RichText::new(&tab.key.timeframe)
@@ -913,7 +1028,7 @@ impl eframe::App for ChartApp {
                         ui.heading(RichText::new("Sin gráficos abiertos").color(TEXT));
                         ui.add_space(4.0);
                         ui.label(
-                            RichText::new("Usa «+» para abrir un símbolo y una temporalidad.")
+                            RichText::new("Usa «+» para elegir source, símbolo y timeframe.")
                                 .color(MUTED),
                         );
                     });
@@ -989,6 +1104,7 @@ impl eframe::App for ChartApp {
             None => {}
         }
         self.show_stop_loss_dialog(ui.ctx());
+        self.show_initial_market_dialog(ui.ctx());
     }
 }
 
@@ -1113,7 +1229,8 @@ mod tests {
     use super::{
         ChartLayout, MAX_CHART_PAGES, MAX_CHARTS, add_chart_to_layout, bar_close_countdown_seconds,
         calculate_stop_loss_price, chart_page_count, chart_page_range, chart_window_geometry,
-        format_countdown, format_market_price, remove_chart_from_layout,
+        format_countdown, format_market_price, remove_chart_from_layout, source_label,
+        symbols_for_source,
     };
     use eframe::egui::{Rect, pos2};
 
@@ -1125,6 +1242,17 @@ mod tests {
 
     fn ids(chart_layout: &ChartLayout) -> Vec<u64> {
         chart_layout.iter().map(|chart| chart.id).collect()
+    }
+
+    #[test]
+    fn symbol_choices_follow_the_selected_source() {
+        assert_eq!(
+            symbols_for_source("binance"),
+            ["BTCUSDT", "ETHUSDT", "ADAUSDT", "SOLUSDT"]
+        );
+        assert_eq!(symbols_for_source("dydx"), ["BTC-USD"]);
+        assert_eq!(source_label("binance"), "Binance");
+        assert_eq!(source_label("dydx"), "dYdX");
     }
 
     #[test]

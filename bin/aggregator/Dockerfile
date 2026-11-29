@@ -1,5 +1,9 @@
 FROM rust:1-bookworm AS builder
 
+RUN apt-get update \
+    && apt-get install --no-install-recommends -y protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
 COPY bin/aggregator/Cargo.toml bin/aggregator/Cargo.lock /app/bin/aggregator/
