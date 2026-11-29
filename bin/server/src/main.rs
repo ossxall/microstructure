@@ -32,7 +32,11 @@ const QUESTDB_CONNECT_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
+    tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::INFO)
+        .with_ansi(false)
+        .with_writer(std::io::stdout)
+        .init();
 
     let questdb_connect =
         std::env::var("QUESTDB_CONNECT").unwrap_or_else(|_| "ws::addr=localhost:9000".to_string());

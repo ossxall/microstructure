@@ -2,7 +2,8 @@ use anyhow::{Context, Result as AnyResult};
 use axum::{Json, extract::State, http::StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Instant};
+use tracing::{error, info, warn};
 
 use crate::{
     market::{DEFAULT_TIMEFRAME, is_supported_timeframe, is_topic_segment},
@@ -33,42 +34,87 @@ pub async fn handler(
     Json(request): Json<HistoryRequest>,
 ) -> std::result::Result<Json<Value>, (StatusCode, String)> {
     if request.source.trim().is_empty() || request.symbol.trim().is_empty() {
+        warn!("Rejected history request: source and symbol must not be empty");
         return Err((
             StatusCode::BAD_REQUEST,
             "source and symbol must not be empty".to_string(),
         ));
     }
     if !is_topic_segment(&request.source) || !is_topic_segment(&request.symbol) {
+        warn!("Rejected history request: invalid source or symbol");
         return Err((
             StatusCode::BAD_REQUEST,
             "source and symbol must be alphanumeric topic segments".to_string(),
         ));
     }
     if !is_supported_timeframe(&request.timeframe) {
+        warn!(
+            timeframe = %request.timeframe,
+            "Rejected history request: unsupported timeframe"
+        );
         return Err((
             StatusCode::BAD_REQUEST,
             "timeframe is not supported".to_string(),
         ));
     }
     let limit = usize::try_from(request.limit).map_err(|_| {
+        warn!(
+            requested_limit = request.limit,
+            "Rejected history request: limit does not fit server address space"
+        );
         (
             StatusCode::BAD_REQUEST,
             "limit does not fit this server's address space".to_string(),
         )
     })?;
 
-    let bar_stores = state
-        .bar_stores_for_series(&request.timeframe, &request.source, &request.symbol)
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let request_started_at = Instant::now();
+    info!(
+        source = %request.source,
+        symbol = %request.symbol,
+        timeframe = %request.timeframe,
+        limit = request.limit,
+        include_raw_ticks = request.include_raw_ticks,
+        "History request started"
+    );
+
+    let bar_stores =
+        match state.bar_stores_for_series(&request.timeframe, &request.source, &request.symbol) {
+            Ok(bar_stores) => bar_stores,
+            Err(error) => {
+                error!(
+                    source = %request.source,
+                    symbol = %request.symbol,
+                    timeframe = %request.timeframe,
+                    error = %error,
+                    "Failed to open history stores"
+                );
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string()));
+            }
+        };
     let source = request.source;
     let symbol = request.symbol;
     let timeframe = request.timeframe;
     let include_raw_ticks = request.include_raw_ticks;
-    let history = tokio::task::spawn_blocking(move || {
+    let read_source = source.clone();
+    let read_symbol = symbol.clone();
+    let read_timeframe = timeframe.clone();
+    let store_count = bar_stores.len();
+    let history_result = tokio::task::spawn_blocking(move || {
+        let read_started_at = Instant::now();
+        info!(
+            source = %read_source,
+            symbol = %read_symbol,
+            timeframe = %read_timeframe,
+            limit,
+            store_count,
+            "History store read started"
+        );
+
         let mut bars_by_time = BTreeMap::<u64, aggregator::model::Bar>::new();
         for bar_store in bar_stores {
             bar_store.refresh()?;
-            for bar in bar_store.read_last_n(&source, &symbol, &timeframe, limit)? {
+            for bar in bar_store.read_last_n(&read_source, &read_symbol, &read_timeframe, limit)? {
                 match bars_by_time.get(&bar.timestamp) {
                     Some(previous) if previous.revision > bar.revision => {}
                     _ => {
@@ -77,12 +123,90 @@ pub async fn handler(
                 }
             }
         }
-        let bars = bars_by_time.into_values().rev().take(limit).collect();
-        serialize_history(bars, include_raw_ticks)
+        let bars: Vec<aggregator::model::Bar> =
+            bars_by_time.into_values().rev().take(limit).collect();
+        let bar_count = bars.len();
+        let raw_tick_count = bars.iter().map(|bar| bar.raw_ticks.len()).sum::<usize>();
+        let read_duration_ms = read_started_at.elapsed().as_millis();
+        info!(
+            source = %read_source,
+            symbol = %read_symbol,
+            timeframe = %read_timeframe,
+            bars = bar_count,
+            raw_ticks = raw_tick_count,
+            duration_ms = read_duration_ms,
+            "History store read completed"
+        );
+
+        info!(
+            source = %read_source,
+            symbol = %read_symbol,
+            timeframe = %read_timeframe,
+            bars = bar_count,
+            raw_ticks = raw_tick_count,
+            include_raw_ticks,
+            "History serialization started"
+        );
+        let serialization_started_at = Instant::now();
+        let history = serialize_history(bars, include_raw_ticks)?;
+        let serialization_duration_ms = serialization_started_at.elapsed().as_millis();
+        info!(
+            source = %read_source,
+            symbol = %read_symbol,
+            timeframe = %read_timeframe,
+            bars = bar_count,
+            raw_ticks = raw_tick_count,
+            duration_ms = serialization_duration_ms,
+            "History serialization completed"
+        );
+
+        Ok::<_, anyhow::Error>((
+            history,
+            bar_count,
+            raw_tick_count,
+            read_duration_ms,
+            serialization_duration_ms,
+        ))
     })
-    .await
-    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
-    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    .await;
+
+    let (history, bar_count, raw_tick_count, read_duration_ms, serialization_duration_ms) =
+        match history_result {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => {
+                error!(
+                    source = %source,
+                    symbol = %symbol,
+                    timeframe = %timeframe,
+                    error = %error,
+                    "History request failed"
+                );
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string()));
+            }
+            Err(error) => {
+                error!(
+                    source = %source,
+                    symbol = %symbol,
+                    timeframe = %timeframe,
+                    error = %error,
+                    "History worker task failed"
+                );
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string()));
+            }
+        };
+
+    info!(
+        source = %source,
+        symbol = %symbol,
+        timeframe = %timeframe,
+        bars = bar_count,
+        raw_ticks = raw_tick_count,
+        include_raw_ticks,
+        read_duration_ms,
+        serialization_duration_ms,
+        duration_ms = request_started_at.elapsed().as_millis(),
+        "History request completed"
+    );
 
     Ok(Json(json!({
         "success": true,

@@ -14,7 +14,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use crate::{routes, state::AppState};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::{
     Router,
@@ -24,7 +24,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use tokio::time::timeout;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -43,14 +43,33 @@ pub async fn start_http_server(state: AppState) {
 }
 
 async fn enforce_request_timeout(request: Request, next: Next) -> Response {
-    match timeout(HTTP_REQUEST_TIMEOUT, next.run(request)).await {
+    let method = request.method().to_string();
+    let path = request.uri().path().to_string();
+    let started_at = Instant::now();
+    info!(%method, %path, "HTTP request started");
+
+    let response = match timeout(HTTP_REQUEST_TIMEOUT, next.run(request)).await {
         Ok(response) => response,
         Err(_) => {
             warn!(
+                %method,
+                %path,
                 timeout_seconds = HTTP_REQUEST_TIMEOUT.as_secs(),
                 "HTTP request timed out"
             );
             (StatusCode::GATEWAY_TIMEOUT, "Request timed out").into_response()
         }
+    };
+
+    let status = response.status();
+    let duration_ms = started_at.elapsed().as_millis();
+    if status.is_server_error() {
+        error!(%method, %path, %status, duration_ms, "HTTP request completed");
+    } else if status.is_client_error() {
+        warn!(%method, %path, %status, duration_ms, "HTTP request completed");
+    } else {
+        info!(%method, %path, %status, duration_ms, "HTTP request completed");
     }
+
+    response
 }
