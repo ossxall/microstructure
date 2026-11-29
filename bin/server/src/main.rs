@@ -17,6 +17,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 use aggregator::bar_store::BarStore;
@@ -26,6 +27,8 @@ use questdb::QuestDb;
 use server::{server::start_http_server, state::AppState};
 
 const DEFAULT_BAR_STORE_SEGMENT_BYTES: u64 = 256 * 1024 * 1024;
+const QUESTDB_CONNECT_ATTEMPTS: u32 = 60;
+const QUESTDB_CONNECT_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -33,21 +36,7 @@ async fn main() -> Result<()> {
 
     let questdb_connect =
         std::env::var("QUESTDB_CONNECT").unwrap_or_else(|_| "ws::addr=localhost:9000".to_string());
-    let questdb = QuestDb::connect(&questdb_connect).context("Failed to connect to QuestDB")?;
-
-    {
-        let mut reader = questdb
-            .borrow_reader()
-            .context("Failed to open QuestDB health-check reader")?;
-        let mut cursor = reader
-            .execute("SELECT 1")
-            .context("Failed to query QuestDB")?;
-        while cursor
-            .next_batch()
-            .context("Failed while reading the QuestDB health check")?
-            .is_some()
-        {}
-    }
+    let questdb = connect_questdb(&questdb_connect).await?;
 
     let pulsar_url =
         std::env::var("PULSAR_URL").unwrap_or_else(|_| "pulsar://localhost:6650".to_string());
@@ -113,4 +102,47 @@ async fn main() -> Result<()> {
     start_http_server(state).await;
 
     Ok(())
+}
+
+async fn connect_questdb(connect_string: &str) -> Result<QuestDb> {
+    for attempt in 1..=QUESTDB_CONNECT_ATTEMPTS {
+        match connect_questdb_once(connect_string) {
+            Ok(questdb) => return Ok(questdb),
+            Err(error) if attempt == QUESTDB_CONNECT_ATTEMPTS => {
+                return Err(error).context(format!(
+                    "Failed to connect to QuestDB after {QUESTDB_CONNECT_ATTEMPTS} attempts"
+                ));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    attempt,
+                    max_attempts = QUESTDB_CONNECT_ATTEMPTS,
+                    error = %error,
+                    "QuestDB is not ready; retrying"
+                );
+                tokio::time::sleep(QUESTDB_CONNECT_RETRY_DELAY).await;
+            }
+        }
+    }
+
+    unreachable!("the QuestDB retry loop always returns")
+}
+
+fn connect_questdb_once(connect_string: &str) -> Result<QuestDb> {
+    let questdb = QuestDb::connect(connect_string).context("Failed to connect to QuestDB")?;
+    {
+        let mut reader = questdb
+            .borrow_reader()
+            .context("Failed to open QuestDB health-check reader")?;
+        let mut cursor = reader
+            .execute("SELECT 1")
+            .context("Failed to query QuestDB")?;
+        while cursor
+            .next_batch()
+            .context("Failed while reading the QuestDB health check")?
+            .is_some()
+        {}
+    }
+
+    Ok(questdb)
 }

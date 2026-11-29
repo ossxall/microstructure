@@ -40,14 +40,20 @@ type ChartLayout = Vec<Chart>;
 const CHARTS_PER_PAGE: usize = 4;
 const MAX_CHART_PAGES: usize = 2;
 const MAX_CHARTS: usize = CHARTS_PER_PAGE * MAX_CHART_PAGES;
-const SOURCE_OPTIONS: [(&str, &str); 2] = [("Binance", "binance"), ("dYdX", "dydx")];
+const SOURCE_OPTIONS: [(&str, &str); 3] = [
+    ("Binance", "binance"),
+    ("dYdX", "dydx"),
+    ("Hyperliquid", "hyperliquid"),
+];
 const BINANCE_SYMBOLS: [&str; 4] = ["BTCUSDT", "ETHUSDT", "ADAUSDT", "SOLUSDT"];
 const DYDX_SYMBOLS: [&str; 1] = ["BTC-USD"];
+const HYPERLIQUID_SYMBOLS: [&str; 2] = ["BTC", "ETH"];
 const TIMEFRAME_OPTIONS: [&str; 7] = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"];
 
 fn symbols_for_source(source: &str) -> &'static [&'static str] {
     match source {
         "dydx" => &DYDX_SYMBOLS,
+        "hyperliquid" => &HYPERLIQUID_SYMBOLS,
         _ => &BINANCE_SYMBOLS,
     }
 }
@@ -1251,8 +1257,10 @@ mod tests {
             ["BTCUSDT", "ETHUSDT", "ADAUSDT", "SOLUSDT"]
         );
         assert_eq!(symbols_for_source("dydx"), ["BTC-USD"]);
+        assert_eq!(symbols_for_source("hyperliquid"), ["BTC", "ETH"]);
         assert_eq!(source_label("binance"), "Binance");
         assert_eq!(source_label("dydx"), "dYdX");
+        assert_eq!(source_label("hyperliquid"), "Hyperliquid");
     }
 
     #[test]

@@ -4,7 +4,6 @@ namespace: default
 resources:
   - ../base
   - ../base/aggregators
-  - infra.yaml
   - aggregator-storage.yaml
   - merger.yaml
 configMapGenerator:

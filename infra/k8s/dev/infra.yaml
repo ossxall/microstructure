@@ -96,6 +96,20 @@ spec:
               containerPort: 8812
             - name: ilp
               containerPort: 9009
+          startupProbe:
+            httpGet:
+              path: /status
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /status
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
           volumeMounts:
             - name: data
               mountPath: /var/lib/questdb
