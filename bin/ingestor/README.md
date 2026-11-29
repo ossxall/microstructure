@@ -11,6 +11,14 @@ Runtime configuration is selected by `APP_ENV`: `dev` loads
 cargo run --manifest-path bin/ingestor/Cargo.toml
 ```
 
+Set `INGESTOR_CONFIG_PATH` to load a YAML file from another location. This takes
+precedence over `APP_ENV` and is intended for mounted Kubernetes ConfigMaps:
+
+```sh
+INGESTOR_CONFIG_PATH=/etc/ingestor/config.yaml \
+  cargo run --manifest-path bin/ingestor/Cargo.toml
+```
+
 Set `APP_ENV=prod` to run the production config locally. `INGESTOR_HEALTH_PORT`
 overrides the endpoint server port while preserving the bind IP from the YAML;
 it defaults to the configured port:
@@ -36,6 +44,48 @@ Edit the selected YAML fields `environment`, `source`, `symbols`, `pulsar_url`,
 and `health_addr` directly. `symbols` is a YAML list, not a comma-separated
 string. The dev file uses the local Pulsar broker; the prod file has an example
 broker hostname that must be replaced.
+
+## Kubernetes: distinct configuration per replica
+
+`infra/k8s/base` contains the shared ingestor `StatefulSet`; `infra/k8s/dev` and
+`infra/k8s/prod` provide separate Kustomize configurations and one YAML file per
+pod (`ingestor-0.yaml`, `ingestor-1.yaml`). Kubernetes injects each pod's name
+through the Downward API, and the process loads the matching file through
+`INGESTOR_CONFIG_PATH`. The dev overlay also includes `infra.yaml`, which
+deploys Redis, QuestDB, Oxia, BookKeeper, and Pulsar, then initializes Pulsar's
+`public/default` namespace. Choose an environment and edit its per-pod config
+and image before applying:
+
+```sh
+kubectl apply -k infra/k8s/dev
+# or
+kubectl apply -k infra/k8s/prod
+```
+
+For the local Minikube development loop, run `./dev.sh`. It starts Minikube if
+needed, builds the ingestor image with the host Docker daemon, loads it into
+Minikube's containerd runtime, and watches/deploys the dev Kustomize manifests
+with Skaffold.
+
+Both overlays deploy to Kubernetes' `default` namespace. Dev and prod resources
+therefore share a namespace when applied to the same cluster.
+
+Dev replicas connect to the in-cluster Pulsar service at `pulsar:6650`.
+Kustomize generates a versioned ConfigMap, so applying after editing a config
+triggers a StatefulSet rollout. Add a matching `ingestor-<ordinal>.yaml` file
+and update that environment's `replicas` count in `kustomization.yaml` before
+scaling; each replica must have its own config. The sample doesn't use an HPA
+because autoscaling without matching per-replica configs would make new pods
+fail to start.
+
+The dev overlay stores Oxia under `/data` and uses the versioned claims
+`oxia-data-v2` and `bookkeeper-data-v2`. When upgrading an earlier local
+deployment, the old claims are left untouched so their data is not deleted.
+
+The manifest sets a 40-second termination grace period so Kubernetes allows the
+ingestor's 30-second SIGTERM drain to finish. `/livez` is used for liveness and
+`/readyz` for readiness; readiness remains false until both the source
+subscription and Pulsar producers are ready.
 
 `source` supports `binance` and `dydx`. Production configuration must use a
 `pulsar+ssl://` endpoint. The broker must allow this service to connect without

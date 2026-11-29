@@ -1,0 +1,442 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: redis-data
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: redis
+  template:
+    metadata:
+      labels:
+        app: redis
+    spec:
+      containers:
+        - name: redis
+          image: redis:7.4.12-alpine
+          command: ["redis-server", "--appendonly", "yes"]
+          ports:
+            - name: redis
+              containerPort: 6379
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: redis-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+spec:
+  selector:
+    app: redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: redis
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: questdb-data
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: questdb
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: questdb
+  template:
+    metadata:
+      labels:
+        app: questdb
+    spec:
+      containers:
+        - name: questdb
+          image: questdb/questdb:10.2.0
+          env:
+            - name: QDB_CAIRO_COMMIT_MODE
+              value: adaptive
+            - name: QDB_HTTP_RECV_BUFFER_SIZE
+              value: 17M
+            - name: QDB_HTTP_SEND_BUFFER_SIZE
+              value: 64M
+          ports:
+            - name: http
+              containerPort: 9000
+            - name: pgwire
+              containerPort: 8812
+            - name: ilp
+              containerPort: 9009
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/questdb
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: questdb-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: questdb
+spec:
+  selector:
+    app: questdb
+  ports:
+    - name: http
+      port: 9000
+      targetPort: http
+    - name: pgwire
+      port: 8812
+      targetPort: pgwire
+    - name: ilp
+      port: 9009
+      targetPort: ilp
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: oxia-data-v2
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oxia
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: oxia
+  template:
+    metadata:
+      labels:
+        app: oxia
+    spec:
+      containers:
+        - name: oxia
+          image: oxia/oxia:0.18.0
+          command:
+            - oxia
+            - standalone
+            - --data-dir
+            - /data/db
+            - --wal-dir
+            - /data/wal
+          ports:
+            - name: oxia
+              containerPort: 6648
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: oxia-data-v2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: oxia
+spec:
+  selector:
+    app: oxia
+  ports:
+    - name: oxia
+      port: 6648
+      targetPort: oxia
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pulsar-init
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Mi
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: initialize-pulsar-metadata-v2
+spec:
+  backoffLimit: 10
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: initialize-pulsar-metadata
+          image: apachepulsar/pulsar:5.0.1
+          env:
+            - name: PULSAR_MEM
+              value: "-Xms128m -Xmx256m -XX:MaxDirectMemorySize=256m"
+          command:
+            - bash
+            - -lc
+            - |
+              until (echo > /dev/tcp/oxia/6648) >/dev/null 2>&1; do
+                sleep 1
+              done
+              if [ -f /init/initialized-v2 ]; then
+                echo "Pulsar cluster metadata already initialized"
+                exit 0
+              fi
+              bin/pulsar initialize-cluster-metadata \
+                --cluster cluster-a \
+                --metadata-store oxia://oxia:6648/default \
+                --configuration-store oxia://oxia:6648/default \
+                --web-service-url http://pulsar:8080 \
+                --broker-service-url pulsar://pulsar:6650 \
+              && touch /init/initialized-v2
+          volumeMounts:
+            - name: init-state
+              mountPath: /init
+      volumes:
+        - name: init-state
+          persistentVolumeClaim:
+            claimName: pulsar-init
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: initialize-pulsar-namespace
+spec:
+  backoffLimit: 10
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: initialize-pulsar-namespace
+          image: apachepulsar/pulsar:5.0.1
+          env:
+            - name: PULSAR_MEM
+              value: "-Xms128m -Xmx256m -XX:MaxDirectMemorySize=256m"
+          command:
+            - bash
+            - -lc
+            - |
+              until (echo > /dev/tcp/pulsar/8080) >/dev/null 2>&1; do
+                sleep 1
+              done
+
+              if ! bin/pulsar-admin --admin-url http://pulsar:8080 tenants get public >/dev/null 2>&1; then
+                bin/pulsar-admin --admin-url http://pulsar:8080 \
+                  tenants create public --allowed-clusters cluster-a
+              fi
+
+              namespaces="$(bin/pulsar-admin --admin-url http://pulsar:8080 namespaces list public)"
+              if ! printf '%s\n' "$namespaces" | grep -Fq 'public/default'; then
+                bin/pulsar-admin --admin-url http://pulsar:8080 \
+                  namespaces create public/default --clusters cluster-a
+              fi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: bookie
+spec:
+  selector:
+    app: bookie
+  ports:
+    - name: bookie
+      port: 3181
+      targetPort: bookie
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: bookkeeper-data-v2
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: bookie
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: bookie
+  template:
+    metadata:
+      labels:
+        app: bookie
+    spec:
+      initContainers:
+        - name: wait-for-pulsar-metadata
+          image: apachepulsar/pulsar:5.0.1
+          command:
+            - bash
+            - -lc
+            - until [ -f /init/initialized-v2 ]; do sleep 1; done
+          volumeMounts:
+            - name: init-state
+              mountPath: /init
+              readOnly: true
+      containers:
+        - name: bookie
+          image: apachepulsar/pulsar:5.0.1
+          env:
+            - name: clusterName
+              value: cluster-a
+            - name: metadataServiceUri
+              value: metadata-store:oxia://oxia:6648/default
+            - name: nettyMaxFrameSizeBytes
+              value: "67119104"
+            - name: advertisedAddress
+              value: bookie
+            - name: BOOKIE_MEM
+              value: "-Xms512m -Xmx512m -XX:MaxDirectMemorySize=512m"
+          command:
+            - bash
+            - -c
+            - bin/apply-config-from-env.py conf/bookkeeper.conf && exec bin/pulsar bookie
+          ports:
+            - name: bookie
+              containerPort: 3181
+          volumeMounts:
+            - name: data
+              mountPath: /pulsar/data/bookkeeper
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: bookkeeper-data-v2
+        - name: init-state
+          persistentVolumeClaim:
+            claimName: pulsar-init
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pulsar
+spec:
+  selector:
+    app: pulsar
+  ports:
+    - name: binary
+      port: 6650
+      targetPort: binary
+    - name: web
+      port: 8080
+      targetPort: web
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pulsar
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: pulsar
+  template:
+    metadata:
+      labels:
+        app: pulsar
+    spec:
+      initContainers:
+        - name: wait-for-bookie
+          image: apachepulsar/pulsar:5.0.1
+          command:
+            - bash
+            - -lc
+            - |
+              until [ -f /init/initialized-v2 ]; do sleep 1; done
+              until (echo > /dev/tcp/bookie/3181) >/dev/null 2>&1; do
+                sleep 1
+              done
+          volumeMounts:
+            - name: init-state
+              mountPath: /init
+              readOnly: true
+      containers:
+        - name: pulsar
+          image: apachepulsar/pulsar:5.0.1
+          env:
+            - name: metadataStoreUrl
+              value: oxia://oxia:6648/default
+            - name: clusterName
+              value: cluster-a
+            - name: advertisedAddress
+              value: pulsar
+            - name: managedLedgerDefaultEnsembleSize
+              value: "1"
+            - name: managedLedgerDefaultWriteQuorum
+              value: "1"
+            - name: managedLedgerDefaultAckQuorum
+              value: "1"
+            - name: maxMessageSize
+              value: "67108864"
+            - name: PULSAR_MEM
+              value: "-Xms512m -Xmx512m -XX:MaxDirectMemorySize=512m"
+          command:
+            - bash
+            - -c
+            - bin/apply-config-from-env.py conf/broker.conf && exec bin/pulsar broker
+          ports:
+            - name: binary
+              containerPort: 6650
+            - name: web
+              containerPort: 8080
+          readinessProbe:
+            tcpSocket:
+              port: binary
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 30
+          volumeMounts:
+            - name: init-state
+              mountPath: /init
+              readOnly: true
+      volumes:
+        - name: init-state
+          persistentVolumeClaim:
+            claimName: pulsar-init

@@ -26,6 +26,18 @@ struct FileConfig {
 
 impl Config {
     pub fn from_file() -> Result<Self> {
+        match env::var("INGESTOR_CONFIG_PATH") {
+            Ok(path) => {
+                let path = path.trim();
+                ensure!(!path.is_empty(), "INGESTOR_CONFIG_PATH cannot be empty");
+                return Self::from_path(Path::new(path), None);
+            }
+            Err(env::VarError::NotPresent) => {}
+            Err(env::VarError::NotUnicode(_)) => {
+                bail!("INGESTOR_CONFIG_PATH must be valid UTF-8")
+            }
+        }
+
         let app_env = match env::var("APP_ENV") {
             Ok(value) => value,
             Err(env::VarError::NotPresent) => "dev".to_string(),
@@ -42,15 +54,21 @@ impl Config {
             _ => bail!("APP_ENV must be 'dev' or 'prod', got {app_env:?}"),
         };
         let config_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(config_file);
-        let contents = fs::read_to_string(&config_path)
+        Self::from_path(&config_path, Some(expected_environment))
+    }
+
+    fn from_path(config_path: &Path, expected_environment: Option<&str>) -> Result<Self> {
+        let contents = fs::read_to_string(config_path)
             .with_context(|| format!("Failed to read {}", config_path.display()))?;
         let mut config =
             Self::parse(&contents).with_context(|| format!("Invalid {}", config_path.display()))?;
-        ensure!(
-            config.environment == expected_environment,
-            "{} requires environment: {expected_environment}",
-            config_path.display()
-        );
+        if let Some(expected_environment) = expected_environment {
+            ensure!(
+                config.environment == expected_environment,
+                "{} requires environment: {expected_environment}",
+                config_path.display()
+            );
+        }
         let health_port = match env::var("INGESTOR_HEALTH_PORT") {
             Ok(port) => Some(port),
             Err(env::VarError::NotPresent) => None,
@@ -200,6 +218,7 @@ fn validate_pulsar_url(url: &str, environment: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{Config, apply_health_port_override, validate_pulsar_url, validate_symbols};
+    use std::path::Path;
 
     #[test]
     fn validates_symbols_for_each_source_protocol() {
@@ -243,6 +262,13 @@ health_addr: "127.0.0.1:8081"
         assert_eq!(prod.environment, "production");
         assert!(Config::from_file_for("staging").is_err());
         assert!(Config::from_file_for("development").is_err());
+    }
+
+    #[test]
+    fn explicit_config_path_accepts_production_config() {
+        let config_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config.prod.yaml");
+        let config = Config::from_path(&config_path, None).unwrap();
+        assert_eq!(config.environment, "production");
     }
 
     #[test]

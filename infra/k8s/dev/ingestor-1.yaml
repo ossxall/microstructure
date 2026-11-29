@@ -1,0 +1,7 @@
+environment: development
+source: binance
+symbols:
+  - ETHUSDT
+  - SOLUSDT
+pulsar_url: pulsar://pulsar:6650
+health_addr: "0.0.0.0:8081"
