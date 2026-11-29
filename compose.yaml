@@ -1,3 +1,0 @@
-# Select a deployment with APP_ENV=dev or APP_ENV=prod. Defaults to dev.
-include:
-  - path: ./compose.${APP_ENV:-dev}.yaml
