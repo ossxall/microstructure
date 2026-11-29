@@ -3,7 +3,6 @@ kind: Kustomization
 namespace: default
 resources:
   - ../base
-  - ../base/aggregators
   - aggregator-storage.yaml
   - aggregator-binance-btcusdt-5m-deployment.yaml
   - aggregator-hyperliquid-btc-5m-deployment.yaml
@@ -21,15 +20,6 @@ configMapGenerator:
   - name: ingestor-hyperliquid-config
     files:
       - config.yaml=ingestor-hyperliquid.yaml
-  - name: aggregator-binance-btcusdt-1m-config
-    files:
-      - config.yaml=aggregator-binance-btcusdt-1m.yaml
-  - name: aggregator-dydx-btc-usd-1m-config
-    files:
-      - config.yaml=aggregator-dydx-btc-usd-1m.yaml
-  - name: aggregator-hyperliquid-btc-1m-config
-    files:
-      - config.yaml=aggregator-hyperliquid-btc-1m.yaml
   - name: aggregator-binance-btcusdt-5m-config
     files:
       - config.yaml=aggregator-binance-btcusdt-5m.yaml
