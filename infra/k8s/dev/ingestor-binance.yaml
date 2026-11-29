@@ -1,6 +1,7 @@
 environment: development
 source: binance
 symbols:
+  - BTCUSDT
   - ETHUSDT
   - SOLUSDT
 pulsar_url: pulsar://pulsar:6650

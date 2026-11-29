@@ -1,5 +1,5 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
-  - ingestor-0.yaml
-  - ingestor-1.yaml
+  - ingestor-binance.yaml
+  - ingestor-dydx.yaml

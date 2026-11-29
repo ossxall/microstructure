@@ -1,18 +1,21 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: ingestor-1
+  name: ingestor-binance
 spec:
-  replicas: 0
+  replicas: 2
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
-      app: ingestor-1
+      app: ingestor-binance
   template:
     metadata:
       labels:
-        app: ingestor-1
+        app: ingestor-binance
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 40
@@ -67,4 +70,4 @@ spec:
       volumes:
         - name: config
           configMap:
-            name: ingestor-1-config
+            name: ingestor-binance-config

@@ -1,6 +1,8 @@
 environment: production
 source: binance
 symbols:
+  - BTCUSDT
+  - ADAUSDT
   - ETHUSDT
   - SOLUSDT
 pulsar_url: pulsar+ssl://pulsar.example.net:6651

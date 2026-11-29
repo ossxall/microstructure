@@ -45,15 +45,17 @@ and `health_addr` directly. `symbols` is a YAML list, not a comma-separated
 string. The dev file uses the local Pulsar broker; the prod file has an example
 broker hostname that must be replaced.
 
-## Kubernetes: distinct configuration per replica
+## Kubernetes: independent source deployments
 
-`infra/k8s/base` contains a separate `Deployment` for each ingestor:
-`ingestor-0` and `ingestor-1`. The `infra/k8s/dev` and `infra/k8s/prod`
-overlays provide a distinct config file and generated ConfigMap for each
-Deployment. This lets you remove an ingestor independently:
+`infra/k8s/base` contains one `Deployment` per source: `ingestor-binance` and
+`ingestor-dydx`. Each has two identical replicas for redundancy. The
+`infra/k8s/dev` and `infra/k8s/prod` overlays provide an independent symbol list
+and generated ConfigMap for each source. Each replica of a Deployment publishes
+the same topics; the merger deduplicates their repeated trades. To remove a
+source independently:
 
 ```sh
-kubectl delete deployment ingestor-1 -n default
+kubectl delete deployment ingestor-dydx -n default
 ```
 
 The dev overlay also includes `infra.yaml`, which deploys Redis, QuestDB, Oxia,
@@ -75,16 +77,27 @@ Both overlays deploy to Kubernetes' `default` namespace. Dev and prod resources
 therefore share a namespace when applied to the same cluster.
 
 Dev ingestors connect to the in-cluster Pulsar service at `pulsar:6650`.
-Kustomize generates a versioned ConfigMap for each ingestor, so applying after
+Kustomize generates a versioned ConfigMap for each source, so applying after
 editing its config triggers a rollout of only that Deployment. Both overlays
-include both ingestors; applying an overlay again will recreate a Deployment
-that was manually deleted. When migrating an existing cluster from the former
-StatefulSet, remove it once before applying the new manifests:
+include both source deployments; applying an overlay again will recreate a
+Deployment that was manually deleted. When migrating from the old numbered
+Deployments or former StatefulSet, apply the new overlay first and wait for both
+source deployments to become ready. Then remove the old workloads; this avoids a
+feed gap, and any temporary duplicate Binance ticks are deduplicated by the
+merger:
 
 ```sh
+kubectl rollout status deployment/ingestor-binance -n default
+kubectl rollout status deployment/ingestor-dydx -n default
+kubectl delete deployment ingestor-0 ingestor-1 -n default --ignore-not-found
 kubectl delete statefulset/ingestor service/ingestor-headless -n default \
   --ignore-not-found
 ```
+
+The checked-in dev overlay runs Binance for `BTCUSDT`, `ETHUSDT`, and `SOLUSDT`,
+and dYdX for `BTC-USD`. The prod overlay runs Binance for `BTCUSDT`, `ADAUSDT`,
+`ETHUSDT`, and `SOLUSDT`, and dYdX for `BTC-USD`. Adjust each source's symbol
+list independently in its overlay.
 
 The dev overlay stores Oxia under `/data` and uses the versioned claims
 `oxia-data-v2` and `bookkeeper-data-v2`. When upgrading an earlier local
@@ -185,13 +198,15 @@ Price and quantity are integer values scaled by `10^8`.
   acknowledged source subscription and configured Pulsar producers with no
   outstanding publish error. Keep this unauthenticated endpoint on the private
   workload network.
-- Two identical replicas intentionally publish duplicate ticks. The merger's
-  Redis fast-path and QuestDB UPSERT key deduplicate the same
-  `(time, source, symbol, id)` identity. This roughly doubles Pulsar ingress and
-  merger work, so size those services for both replicas.
+- Each source has two identical replicas, which intentionally publish duplicate
+  ticks for the same `(source, symbol)` topics. The merger's Redis fast-path and
+  QuestDB UPSERT key deduplicate `(time, source, symbol, id)`. This roughly
+  doubles Pulsar ingress and merger work per source; size those services for all
+  configured source replicas.
 
-The feed is live-only: if **both** replicas miss the same interval, or a shared
-dependency (exchange, network path, or Pulsar) is unavailable long enough to
-exhaust the in-memory buffers, the ingestor cannot backfill the missing trades.
-Use rolling deployments that keep at least one replica connected, and alert on
-replica count, subscription failures, reconnects, and sustained Pulsar retries.
+The feed is live-only: if **both replicas of a source** miss the same interval,
+or a shared dependency (exchange, network path, or Pulsar) is unavailable long
+enough to exhaust the in-memory buffers, the ingestor cannot backfill the missing
+trades. Use rolling deployments that keep at least one replica connected, and
+alert on replica count, subscription failures, reconnects, and sustained Pulsar
+retries.

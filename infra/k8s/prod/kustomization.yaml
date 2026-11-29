@@ -4,12 +4,12 @@ namespace: default
 resources:
   - ../base
 configMapGenerator:
-  - name: ingestor-0-config
+  - name: ingestor-binance-config
     files:
-      - config.yaml=ingestor-0.yaml
-  - name: ingestor-1-config
+      - config.yaml=ingestor-binance.yaml
+  - name: ingestor-dydx-config
     files:
-      - config.yaml=ingestor-1.yaml
+      - config.yaml=ingestor-dydx.yaml
 images:
   - name: microstructure/ingestor
     newName: registry.example.com/microstructure/ingestor

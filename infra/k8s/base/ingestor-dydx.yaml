@@ -1,18 +1,21 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: ingestor-0
+  name: ingestor-dydx
 spec:
-  replicas: 1
+  replicas: 2
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
-      app: ingestor-0
+      app: ingestor-dydx
   template:
     metadata:
       labels:
-        app: ingestor-0
+        app: ingestor-dydx
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 40
@@ -67,4 +70,4 @@ spec:
       volumes:
         - name: config
           configMap:
-            name: ingestor-0-config
+            name: ingestor-dydx-config
