@@ -47,14 +47,18 @@ broker hostname that must be replaced.
 
 ## Kubernetes: distinct configuration per replica
 
-`infra/k8s/base` contains the shared ingestor `StatefulSet`; `infra/k8s/dev` and
-`infra/k8s/prod` provide separate Kustomize configurations and one YAML file per
-pod (`ingestor-0.yaml`, `ingestor-1.yaml`). Kubernetes injects each pod's name
-through the Downward API, and the process loads the matching file through
-`INGESTOR_CONFIG_PATH`. The dev overlay also includes `infra.yaml`, which
-deploys Redis, QuestDB, Oxia, BookKeeper, and Pulsar, then initializes Pulsar's
-`public/default` namespace. Choose an environment and edit its per-pod config
-and image before applying:
+`infra/k8s/base` contains a separate `Deployment` for each ingestor:
+`ingestor-0` and `ingestor-1`. The `infra/k8s/dev` and `infra/k8s/prod`
+overlays provide a distinct config file and generated ConfigMap for each
+Deployment. This lets you remove an ingestor independently:
+
+```sh
+kubectl delete deployment ingestor-1 -n default
+```
+
+The dev overlay also includes `infra.yaml`, which deploys Redis, QuestDB, Oxia,
+BookKeeper, and Pulsar, then initializes Pulsar's `public/default` namespace.
+Choose an environment and apply:
 
 ```sh
 kubectl apply -k infra/k8s/dev
@@ -70,13 +74,17 @@ with Skaffold.
 Both overlays deploy to Kubernetes' `default` namespace. Dev and prod resources
 therefore share a namespace when applied to the same cluster.
 
-Dev replicas connect to the in-cluster Pulsar service at `pulsar:6650`.
-Kustomize generates a versioned ConfigMap, so applying after editing a config
-triggers a StatefulSet rollout. Add a matching `ingestor-<ordinal>.yaml` file
-and update that environment's `replicas` count in `kustomization.yaml` before
-scaling; each replica must have its own config. The sample doesn't use an HPA
-because autoscaling without matching per-replica configs would make new pods
-fail to start.
+Dev ingestors connect to the in-cluster Pulsar service at `pulsar:6650`.
+Kustomize generates a versioned ConfigMap for each ingestor, so applying after
+editing its config triggers a rollout of only that Deployment. Both overlays
+include both ingestors; applying an overlay again will recreate a Deployment
+that was manually deleted. When migrating an existing cluster from the former
+StatefulSet, remove it once before applying the new manifests:
+
+```sh
+kubectl delete statefulset/ingestor service/ingestor-headless -n default \
+  --ignore-not-found
+```
 
 The dev overlay stores Oxia under `/data` and uses the versioned claims
 `oxia-data-v2` and `bookkeeper-data-v2`. When upgrading an earlier local
