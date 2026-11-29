@@ -14,10 +14,13 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 use crate::models::Tick;
-use anyhow::{Result, bail};
+use anyhow::Result;
 use async_channel::{Receiver, Sender};
 use std::time::Duration;
-use tokio::time::{Interval, MissedTickBehavior, interval};
+use tokio::{
+    sync::watch,
+    time::{Instant, sleep_until},
+};
 use tracing::info;
 
 const MAX_BATCH_SIZE: usize = 10_000;
@@ -25,51 +28,111 @@ const MAX_BATCH_AGE: Duration = Duration::from_millis(250);
 
 /// Collects incoming ticks into batches and dispatches them when either:
 /// - the batch reaches `MAX_BATCH_SIZE`, or
-/// - the batch age exceeds `MAX_BATCH_AGE`.
+/// - the batch age reaches `MAX_BATCH_AGE`.
 ///
-/// If the input channel closes, any pending ticks are flushed before returning
-/// an error indicating the channel was closed.
-pub async fn run(tick_rx: Receiver<Vec<Tick>>, batch_tx: Sender<Vec<Tick>>) -> Result<()> {
+/// On shutdown or input closure, queued ticks and the current batch are drained.
+pub async fn run(
+    tick_rx: Receiver<Tick>,
+    batch_tx: Sender<Vec<Tick>>,
+    mut shutdown: watch::Receiver<bool>,
+) -> Result<()> {
     let mut batch: Vec<Tick> = Vec::with_capacity(MAX_BATCH_SIZE);
-
-    let mut timer: Interval = interval(MAX_BATCH_AGE);
-    timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut batch_deadline: Option<Instant> = None;
+    let mut stopping = *shutdown.borrow();
 
     loop {
+        let idle_deadline = Instant::now() + Duration::from_secs(24 * 60 * 60);
         tokio::select! {
-
+            _ = shutdown.changed(), if !stopping => {
+                stopping = true;
+            }
+            _ = sleep_until(batch_deadline.unwrap_or(idle_deadline)), if batch_deadline.is_some() => {
+                if !batch.is_empty() {
+                    info!("Dispatching batch (timeout): {} ticks", batch.len());
+                    batch_tx.send(std::mem::take(&mut batch)).await?;
+                    batch = Vec::with_capacity(MAX_BATCH_SIZE);
+                }
+                batch_deadline = None;
+            }
             result = tick_rx.recv() => {
-                let ticks = match result {
-                    Ok(t) => t,
+                match result {
+                    Ok(tick) => {
+                        if batch.is_empty() {
+                            batch_deadline = Some(Instant::now() + MAX_BATCH_AGE);
+                        }
+                        batch.push(tick);
+                    }
                     Err(_) => {
                         if !batch.is_empty() {
+                            info!("Flushing final batch: {} ticks", batch.len());
                             batch_tx.send(batch).await?;
                         }
-
-                        bail!("Tick channel closed");
+                        return Ok(());
                     }
-                };
-
-                batch.extend(ticks);
+                }
 
                 if batch.len() >= MAX_BATCH_SIZE {
                     info!("Dispatching batch: {} ticks", batch.len());
-
-                    batch_tx.send(batch).await?;
-
+                    batch_tx.send(std::mem::take(&mut batch)).await?;
                     batch = Vec::with_capacity(MAX_BATCH_SIZE);
-                }
-            }
-
-            _ = timer.tick() => {
-                if !batch.is_empty() {
-                    info!("Dispatching batch (timeout): {} ticks", batch.len());
-
-                    batch_tx.send(batch).await?;
-
-                    batch = Vec::with_capacity(MAX_BATCH_SIZE);
+                    batch_deadline = None;
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run;
+    use crate::models::Tick;
+    use async_channel::bounded;
+    use tokio::sync::watch;
+
+    fn tick(id: &str) -> Tick {
+        Tick {
+            source: "binance".to_string(),
+            symbol: "BTCUSDT".to_string(),
+            id: id.to_string(),
+            time: 1,
+            price: 1,
+            qty: 1,
+            is_buyer_maker: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn flushes_pending_ticks_when_source_channel_closes() {
+        let (tick_tx, tick_rx) = bounded(4);
+        let (batch_tx, batch_rx) = bounded(1);
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let dispatcher = tokio::spawn(run(tick_rx, batch_tx, shutdown_rx));
+        tick_tx.send(tick("1")).await.unwrap();
+        tick_tx.send(tick("2")).await.unwrap();
+        drop(tick_tx);
+
+        dispatcher.await.unwrap().unwrap();
+        let batch = batch_rx.recv().await.unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].id, "1");
+        assert_eq!(batch[1].id, "2");
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_ticks_queued_before_the_source_stops() {
+        let (tick_tx, tick_rx) = bounded(4);
+        let (batch_tx, batch_rx) = bounded(1);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let dispatcher = tokio::spawn(run(tick_rx, batch_tx, shutdown_rx));
+        tick_tx.send(tick("queued")).await.unwrap();
+        shutdown_tx.send(true).unwrap();
+        drop(tick_tx);
+
+        dispatcher.await.unwrap().unwrap();
+        let batch = batch_rx.recv().await.unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].id, "queued");
     }
 }

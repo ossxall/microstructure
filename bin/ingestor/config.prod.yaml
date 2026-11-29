@@ -1,0 +1,8 @@
+# Replace the example broker hostname with the production Pulsar endpoint.
+environment: production
+source: binance
+symbols:
+  - BTCUSDT
+  - ADAUSDT
+pulsar_url: pulsar+ssl://pulsar.example.net:6651
+health_addr: "0.0.0.0:8081"

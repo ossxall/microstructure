@@ -40,7 +40,13 @@ pub fn decimal_to_scaled_u64(value: &str) -> Result<u64> {
         mantissa / divisor
     };
 
-    u64::try_from(scaled).context("scaled decimal value is outside the u64 range")
+    let scaled = u64::try_from(scaled).context("scaled decimal value is outside the u64 range")?;
+    ensure!(
+        scaled <= i64::MAX as u64,
+        "scaled decimal value exceeds the downstream i64 range"
+    );
+
+    Ok(scaled)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,5 +84,14 @@ mod tests {
         assert!(decimal_to_scaled_u64("0").is_err());
         assert!(decimal_to_scaled_u64("0.00000000").is_err());
         assert!(decimal_to_scaled_u64("-1").is_err());
+    }
+
+    #[test]
+    fn rejects_scaled_values_outside_the_downstream_signed_range() {
+        assert_eq!(
+            decimal_to_scaled_u64("92233720368.54775807").unwrap(),
+            i64::MAX as u64
+        );
+        assert!(decimal_to_scaled_u64("92233720368.54775808").is_err());
     }
 }

@@ -17,7 +17,29 @@ use crate::models::{Tick, decimal_to_scaled_u64};
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use tracing::warn;
+use std::{error::Error, fmt};
+use tracing::{debug, info, warn};
+
+#[derive(Debug)]
+pub struct DydxServerError {
+    message: String,
+}
+
+impl DydxServerError {
+    fn new(message: &str) -> Self {
+        Self {
+            message: message.chars().take(512).collect(),
+        }
+    }
+}
+
+impl fmt::Display for DydxServerError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "dYdX server error: {}", self.message)
+    }
+}
+
+impl Error for DydxServerError {}
 
 #[derive(Debug, Deserialize)]
 struct MessageType {
@@ -25,7 +47,7 @@ struct MessageType {
     msg_type: String,
 }
 
-/**
+/*
 * {
        "id": "05e4dc7a0000000200000012",
        "side": "SELL",
@@ -72,35 +94,74 @@ struct DydxWsMessage {
 }
 
 #[inline]
-fn side_to_u8(side: &str) -> u8 {
+fn side_to_u8(side: &str) -> Option<u8> {
     match side {
-        "BUY" => 0,
-        "SELL" => 1,
-        _ => 255,
+        "BUY" => Some(0),
+        "SELL" => Some(1),
+        _ => None,
     }
+}
+
+fn is_valid_symbol(symbol: &str) -> bool {
+    !symbol.is_empty()
+        && symbol.len() <= 32
+        && symbol.as_bytes()[0].is_ascii_alphanumeric()
+        && symbol.as_bytes()[symbol.len() - 1].is_ascii_alphanumeric()
+        && !symbol.contains("--")
+        && symbol
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'-')
 }
 
 /// Parses a dYdX WebSocket message into a collection of `Tick`s.
 ///
 /// Only `channel_data` messages containing trades are converted into ticks.
-/// Connection, subscription, error, and unknown message types return an empty
-/// vector without failing.
+/// Informational and unknown messages return an empty vector. Exchange error
+/// messages are returned as errors so the connection is not treated as healthy.
 pub fn parse_dydx_trade(text: &str) -> Result<Vec<Tick>> {
     let msg_type: MessageType = serde_json::from_str(text)?;
 
     match msg_type.msg_type.as_str() {
         "channel_data" => {
             let message: DydxWsMessage = serde_json::from_str(text)?;
+            if !is_valid_symbol(&message.id) {
+                warn!("Ignoring dYdX trade message with an invalid market symbol");
+                return Ok(Vec::new());
+            }
 
             let mut ticks: Vec<Tick> = Vec::with_capacity(message.contents.trades.len());
 
             for trade in message.contents.trades {
+                if trade.id.is_empty() || trade.id.len() > 128 {
+                    warn!("Ignoring dYdX trade with an invalid trade id");
+                    continue;
+                }
                 let scaled_values = decimal_to_scaled_u64(&trade.price)
                     .and_then(|price| decimal_to_scaled_u64(&trade.size).map(|qty| (price, qty)));
                 let (price, qty) = match scaled_values {
                     Ok(values) => values,
                     Err(error) => {
                         warn!(%error, trade_id = %trade.id, "Ignoring dYdX trade with invalid price, size, or precision");
+                        continue;
+                    }
+                };
+
+                let time = match u64::try_from(trade.created_at.timestamp_millis()) {
+                    Ok(time) => time,
+                    Err(error) => {
+                        warn!(%error, trade_id = %trade.id, "Ignoring dYdX trade with a timestamp before the Unix epoch");
+                        continue;
+                    }
+                };
+
+                let is_buyer_maker = match side_to_u8(&trade.side) {
+                    Some(side) => side,
+                    None => {
+                        warn!(
+                            side = %trade.side,
+                            trade_id = %trade.id,
+                            "Ignoring dYdX trade with an unknown side"
+                        );
                         continue;
                     }
                 };
@@ -112,13 +173,13 @@ pub fn parse_dydx_trade(text: &str) -> Result<Vec<Tick>> {
 
                     id: trade.id,
 
-                    time: trade.created_at.timestamp_millis() as u64,
+                    time,
 
                     price,
 
                     qty,
 
-                    is_buyer_maker: side_to_u8(&trade.side),
+                    is_buyer_maker,
                 };
 
                 ticks.push(tick);
@@ -128,23 +189,20 @@ pub fn parse_dydx_trade(text: &str) -> Result<Vec<Tick>> {
         }
 
         "connected" => {
-            println!("Connected");
-            return Ok(Vec::new());
+            info!("Connected to dYdX WebSocket");
+            Ok(Vec::new())
         }
 
         "subscribed" => {
-            println!("Subscribed");
-            return Ok(Vec::new());
+            debug!("Received dYdX subscription acknowledgement");
+            Ok(Vec::new())
         }
 
-        "error" => {
-            println!("Exchange error: {text}");
-            return Ok(Vec::new());
-        }
+        "error" => Err(DydxServerError::new(text).into()),
 
         other => {
-            println!("Unknown message type: {other}");
-            return Ok(Vec::new());
+            debug!(message_type = other, "Ignoring unknown dYdX message type");
+            Ok(Vec::new())
         }
     }
 }
@@ -168,5 +226,31 @@ mod tests {
         assert_eq!(ticks.len(), 1);
         assert_eq!(ticks[0].id, "trade-1");
         assert_eq!(ticks[0].qty, 9_850_000);
+    }
+
+    #[test]
+    fn skips_trades_with_timestamps_before_the_unix_epoch() {
+        let message = r#"{
+            "type":"channel_data",
+            "id":"BTC-USD",
+            "contents":{"trades":[
+                {"id":"pre-epoch","side":"BUY","size":"1","price":"1","createdAt":"1969-12-31T23:59:59.999Z"}
+            ]}
+        }"#;
+
+        assert!(parse_dydx_trade(message).unwrap().is_empty());
+    }
+
+    #[test]
+    fn skips_trades_with_unknown_side_values() {
+        let message = r#"{
+            "type":"channel_data",
+            "id":"BTC-USD",
+            "contents":{"trades":[
+                {"id":"bad-side","side":"UNKNOWN","size":"1","price":"1","createdAt":"2026-07-24T21:47:35.074Z"}
+            ]}
+        }"#;
+
+        assert!(parse_dydx_trade(message).unwrap().is_empty());
     }
 }

@@ -1,0 +1,41 @@
+services:
+  ingestor:
+    image: microstructure-ingestor:latest
+    build:
+      context: .
+      dockerfile: bin/ingestor/Dockerfile
+    restart: unless-stopped
+    init: true
+    deploy:
+      replicas: 2
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 40s
+    environment:
+      APP_ENV: prod
+      INGESTOR_HEALTH_PORT: ${INGESTOR_HEALTH_PORT:-8081}
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - type: bind
+        source: ./bin/ingestor/config.prod.yaml
+        target: /app/bin/ingestor/config.prod.yaml
+        read_only: true
+    expose:
+      - "${INGESTOR_HEALTH_PORT:-8081}"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - curl --fail --silent http://127.0.0.1:${INGESTOR_HEALTH_PORT:-8081}/livez || exit 1
+      interval: 30s
+      timeout: 2s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

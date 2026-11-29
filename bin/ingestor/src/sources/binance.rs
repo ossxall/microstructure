@@ -1,7 +1,29 @@
 use crate::models::{Tick, decimal_to_scaled_u64};
 use anyhow::Result;
 use serde::Deserialize;
+use std::{error::Error, fmt};
 use tracing::warn;
+
+#[derive(Debug)]
+pub struct BinanceServerError {
+    message: String,
+}
+
+impl BinanceServerError {
+    fn new(message: &str) -> Self {
+        Self {
+            message: message.chars().take(512).collect(),
+        }
+    }
+}
+
+impl fmt::Display for BinanceServerError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Binance server error: {}", self.message)
+    }
+}
+
+impl Error for BinanceServerError {}
 
 /**
 Binance wsconection logs example:
@@ -61,6 +83,14 @@ struct BinanceTrade {
 pub fn parse_binance_trade(text: &str) -> Result<Vec<Tick>> {
     let value: serde_json::Value = serde_json::from_str(text)?;
 
+    if let Some(error) = value.get("error") {
+        return Err(BinanceServerError::new(&error.to_string()).into());
+    }
+
+    if value.get("code").is_some() && value.get("msg").is_some() {
+        return Err(BinanceServerError::new(&value.to_string()).into());
+    }
+
     // ACK del SUBSCRIBE
     if value.get("result").is_some() {
         return Ok(Vec::new());
@@ -72,6 +102,16 @@ pub fn parse_binance_trade(text: &str) -> Result<Vec<Tick>> {
     }
 
     let trade: BinanceTrade = serde_json::from_value(value)?;
+    if trade.symbol.is_empty()
+        || trade.symbol.len() > 32
+        || !trade
+            .symbol
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+    {
+        warn!("Ignoring Binance trade with an invalid symbol");
+        return Ok(Vec::new());
+    }
 
     let price = match decimal_to_scaled_u64(&trade.price) {
         Ok(value) => value,
@@ -125,5 +165,24 @@ mod tests {
         let zero_quantity =
             r#"{"e":"trade","T":1000,"s":"BTCUSDT","t":3,"p":"1","q":"0.00000000","m":false}"#;
         assert!(parse_binance_trade(zero_quantity).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reports_subscription_errors_from_binance() {
+        let legacy_error = r#"{"code":2,"msg":"Invalid request","id":1}"#;
+        assert!(
+            parse_binance_trade(legacy_error)
+                .unwrap_err()
+                .downcast_ref::<super::BinanceServerError>()
+                .is_some()
+        );
+
+        let api_error = r#"{"id":1,"status":400,"error":{"code":-1100,"msg":"Invalid symbol"}}"#;
+        assert!(
+            parse_binance_trade(api_error)
+                .unwrap_err()
+                .downcast_ref::<super::BinanceServerError>()
+                .is_some()
+        );
     }
 }
