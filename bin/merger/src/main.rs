@@ -228,7 +228,7 @@ async fn process_message(
 
     let mut identities = HashMap::with_capacity(ticks.len());
     for tick in &ticks {
-        let key = redis_key(&config.redis_key_prefix, tick);
+        let key = redis_key(&config.redis_key_prefix, tick)?;
         // Match QuestDB UPSERT semantics for duplicate identities in one
         // MessagePack batch: retain the last version of the tick.
         identities.insert(key, tick.clone());

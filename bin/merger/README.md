@@ -33,12 +33,27 @@ between restarts to keep the broker cursor. The namespace is rescanned every
 Messages use the same MessagePack envelope as the ingestor:
 
 ```text
-{ ticks: [{ source, symbol, id, time, price, qty, is_buyer_maker }] }
+{ ticks: [{ source, symbol, id, time, price, qty, is_buyer_maker, time_us }] }
 ```
 
-`time` is epoch milliseconds; `price` and `qty` are integer values scaled by
-`10^8`. They are stored unchanged as QuestDB `LONG` columns. An out-of-range
-value is rejected instead of being rounded or truncated.
+`time` is the legacy epoch-millisecond field. `time_us` is the canonical epoch
+timestamp in microseconds; older batches without `time_us` are read as
+`time * 1,000`. Binance timestamps are exact multiples of 1,000 microseconds;
+dYdX timestamps retain submillisecond precision to QuestDB's microsecond
+resolution. The merger writes that timestamp directly to QuestDB. `price` and
+`qty` remain integer values scaled by `10^8` and are stored unchanged as LONG
+columns.
+
+For a rolling upgrade, deploy the updated merger everywhere before updating
+ingestors: the new merger accepts old batches without `time_us`, but old merger
+versions cannot decode the extended MessagePack tuple.
+
+During the dYdX producer rollout, old and new replicas can briefly publish the
+same trade ID with different timestamp precision. Since QuestDB's UPSERT key
+includes the timestamp, both versions can be stored as separate rows. To avoid
+that one-time transition duplicate, stop the old dYdX producers before starting
+the new ones; this creates a short live-feed gap because the source cannot
+backfill missed trades.
 
 ## Delivery and deduplication
 
@@ -71,15 +86,15 @@ sync. Keep `QUESTDB_SF_DIR` on persistent storage. The QuestDB service in
 | `PULSAR_MAX_REDELIVER_COUNT` | `10` | Attempts before routing to the DLQ |
 | `PULSAR_DEAD_LETTER_TOPIC` | `persistent://public/default/merger-dead-letter` | Poison-message topic |
 | `REDIS_URL` | `redis://localhost:6379/0` | Redis connection |
-| `REDIS_KEY_PREFIX` | `merger:tick:v1` | Prefix for hashed trade identities |
+| `REDIS_KEY_PREFIX` | `merger:tick:v2` | Prefix for hashed trade identities |
 | `REDIS_TTL_SECONDS` | `2592000` | Redis dedup-cache lifetime |
 | `QUESTDB_CONNECT` | `ws::addr=localhost:9000` | QuestDB QWP connection string; may include authentication/TLS options |
 | `QUESTDB_SF_DIR` | `./data/questdb-sf` | Persistent client store-and-forward directory, relative to `bin/merger` |
 
 The merger creates the `ticks` table at startup using
-[`infra/sql/questdb_ticks.sql`](../../infra/sql/questdb_ticks.sql). The schema
-uses epoch-millisecond timestamps, scaled integer price/quantity, and the
-original `is_buyer_maker` byte value.
+[`infra/sql/questdb_ticks.sql`](../../infra/sql/questdb_ticks.sql). QuestDB's
+`TIMESTAMP` stores epoch microseconds; the table also keeps scaled integer
+price/quantity and the original `is_buyer_maker` byte value.
 
 The service manages QuestDB's `sf_dir`, `sf_durability`,
 `request_durable_ack`, and sender-pool options itself; do not set those in

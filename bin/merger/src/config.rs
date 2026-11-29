@@ -56,7 +56,7 @@ impl Config {
                 "persistent://public/default/merger-dead-letter",
             ),
             redis_url: read("REDIS_URL", "redis://localhost:6379/0"),
-            redis_key_prefix: read("REDIS_KEY_PREFIX", "merger:tick:v1"),
+            redis_key_prefix: read("REDIS_KEY_PREFIX", "merger:tick:v2"),
             redis_ttl_seconds: read_parse("REDIS_TTL_SECONDS", 30 * 24 * 60 * 60)?,
             questdb_connect: read("QUESTDB_CONNECT", "ws::addr=localhost:9000"),
             questdb_sf_dir,

@@ -64,7 +64,7 @@ mod tests {
 
     #[test]
     fn compresses_large_json_below_the_qwp_row_limit_and_round_trips() {
-        let tick = r#"{"time":"1764000000000","time_us":"1764000000123","source":"binance","symbol":"BTCUSDT","id":"123456789","price":"912345678901","qty":"12345678","is_buyer_maker":0},"#;
+        let tick = r#"{"time":"1764000000000","time_us":"1764000000000123","source":"binance","symbol":"BTCUSDT","id":"123456789","price":"912345678901","qty":"12345678","is_buyer_maker":0},"#;
         let payload = format!("[{}]", tick.repeat(250_000));
 
         let stored = encode(&payload).unwrap();

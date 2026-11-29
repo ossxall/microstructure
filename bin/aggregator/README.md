@@ -104,10 +104,10 @@ product. `is_buyer_maker=0` contributes to buy flow and `=1` to sell flow;
 other values remain in `raw_ticks` and contribute to total flow, but are
 excluded from side-specific totals. Price changes and their moments/histogram
 are integer price changes, not percentage returns. Inter-arrival times are
-represented in microseconds, but the configured exchange sources expose event
-timestamps at millisecond precision; their effective inter-arrival resolution
-is therefore 1,000 microseconds, and same-millisecond trades can have zero
-inter-arrival.
+represented in microseconds. Binance provides millisecond event timestamps,
+which are stored as exact multiples of 1,000 microseconds. dYdX timestamps are
+preserved to microsecond precision in QuestDB (sub-microsecond nanoseconds are
+truncated); same-microsecond trades can therefore have zero inter-arrival.
 
 Ingestion accepts only positive price/quantity values that can be represented
 exactly at the fixed `10^8` scale. Decimal input with more than eight fractional

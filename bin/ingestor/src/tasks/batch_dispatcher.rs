@@ -98,6 +98,7 @@ mod tests {
             price: 1,
             qty: 1,
             is_buyer_maker: 0,
+            time_us: 1_000,
         }
     }
 

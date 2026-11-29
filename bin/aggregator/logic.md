@@ -366,12 +366,12 @@ Bar
   no `revision`.
 - `timestamp`, `header.timestamp`, `first_event_ts`, `last_event_ts`,
   `raw_ticks[].time` y los timestamps de barra/evento son milisegundos Unix UTC.
-  `raw_ticks[].time` trunca a milisegundos el timestamp de entrada; `time_us`
-  conserva los microsegundos exactos y se usa en el checksum. Se rechazan
-  timestamps negativos. Los interarribos se expresan en microsegundos; las
-  fuentes visibles entregan timestamps de evento en milisegundos, por lo que
-  sus intervalos tienen resolución efectiva de 1.000 μs y trades en el mismo
-  milisegundo pueden producir intervalos cero.
+  `raw_ticks[].time` es la vista truncada a milisegundos; `raw_ticks[].time_us`
+  conserva la marca temporal canónica en microsegundos y se usa en el checksum.
+  Binance aporta milisegundos exactos (múltiplos de 1.000 μs); dYdX se conserva
+  a resolución de microsegundos, truncando solo la fracción submicrosegundo.
+  Se rechazan timestamps negativos. Los interarribos se expresan en
+  microsegundos y trades en el mismo microsegundo pueden producir intervalos cero.
 - `first_trade_id_raw` y `last_trade_id_raw` son los IDs originales
   autoritativos. `first_trade_id`/`last_trade_id` contienen el `u64` parseado si
   es posible; en caso contrario, contienen FNV-1a de 64 bits de los bytes UTF-8

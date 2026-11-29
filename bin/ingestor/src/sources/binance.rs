@@ -127,6 +127,13 @@ pub fn parse_binance_trade(text: &str) -> Result<Vec<Tick>> {
             return Ok(Vec::new());
         }
     };
+    let time_us = match trade.trade_time.checked_mul(1_000) {
+        Some(value) => value,
+        None => {
+            warn!("Ignoring Binance trade with an out-of-range timestamp");
+            return Ok(Vec::new());
+        }
+    };
 
     Ok(vec![Tick {
         source: "binance".to_string(),
@@ -142,6 +149,8 @@ pub fn parse_binance_trade(text: &str) -> Result<Vec<Tick>> {
         qty,
 
         is_buyer_maker: trade.is_buyer_maker as u8,
+
+        time_us,
     }])
 }
 
@@ -157,6 +166,8 @@ mod tests {
         assert_eq!(ticks.len(), 1);
         assert_eq!(ticks[0].price, 6_090_070_000_000);
         assert_eq!(ticks[0].qty, 100_000);
+        assert_eq!(ticks[0].time, 1_000);
+        assert_eq!(ticks[0].time_us, 1_000_000);
 
         let too_precise =
             r#"{"e":"trade","T":1000,"s":"BTCUSDT","t":2,"p":"1.000000001","q":"1","m":false}"#;

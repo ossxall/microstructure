@@ -174,8 +174,12 @@ uses the same value for its health check and, in production, the exposed
 container port.
 
 Messages use MessagePack and contain a batch with the `Tick` fields in this
-order: `source`, `symbol`, `id`, `time`, `price`, `qty`, `is_buyer_maker`.
-Price and quantity are integer values scaled by `10^8`.
+order: `source`, `symbol`, `id`, `time`, `price`, `qty`, `is_buyer_maker`,
+`time_us`. `time` is retained as epoch milliseconds for rolling compatibility;
+`time_us` is the canonical epoch-microsecond timestamp. Older consumers can
+not necessarily decode the extended MessagePack tuple, so deploy the updated
+merger before updated ingestors. The new merger accepts older messages without
+`time_us`. Price and quantity are integer values scaled by `10^8`.
 
 ## Production operation
 

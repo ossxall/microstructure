@@ -146,8 +146,8 @@ pub fn parse_dydx_trade(text: &str) -> Result<Vec<Tick>> {
                     }
                 };
 
-                let time = match u64::try_from(trade.created_at.timestamp_millis()) {
-                    Ok(time) => time,
+                let time_us = match u64::try_from(trade.created_at.timestamp_micros()) {
+                    Ok(time_us) => time_us,
                     Err(error) => {
                         warn!(%error, trade_id = %trade.id, "Ignoring dYdX trade with a timestamp before the Unix epoch");
                         continue;
@@ -173,13 +173,15 @@ pub fn parse_dydx_trade(text: &str) -> Result<Vec<Tick>> {
 
                     id: trade.id,
 
-                    time,
+                    time: time_us / 1_000,
 
                     price,
 
                     qty,
 
                     is_buyer_maker,
+
+                    time_us,
                 };
 
                 ticks.push(tick);
@@ -239,6 +241,30 @@ mod tests {
         }"#;
 
         assert!(parse_dydx_trade(message).unwrap().is_empty());
+    }
+
+    #[test]
+    fn preserves_dydx_submillisecond_timestamps_to_microsecond_precision() {
+        let created_at = "2026-07-24T21:47:35.074123456Z";
+        let message = r#"{
+            "type":"channel_data",
+            "id":"BTC-USD",
+            "contents":{"trades":[
+                {"id":"submillisecond","side":"BUY","size":"1","price":"1","createdAt":"2026-07-24T21:47:35.074123456Z"}
+            ]}
+        }"#;
+
+        let ticks = parse_dydx_trade(message).unwrap();
+        let expected_time_us = u64::try_from(
+            chrono::DateTime::parse_from_rfc3339(created_at)
+                .unwrap()
+                .timestamp_micros(),
+        )
+        .unwrap();
+        assert_eq!(ticks.len(), 1);
+        assert_eq!(ticks[0].time, expected_time_us / 1_000);
+        assert_eq!(ticks[0].time_us, expected_time_us);
+        assert_eq!(ticks[0].time_us % 1_000, 123);
     }
 
     #[test]

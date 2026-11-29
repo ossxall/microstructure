@@ -54,10 +54,15 @@ pub struct Tick {
     pub source: String,
     pub symbol: String,
     pub id: String,
+    /// Legacy epoch-millisecond timestamp, retained for rolling compatibility.
     pub time: u64,
     pub price: u64,
     pub qty: u64,
     pub is_buyer_maker: u8,
+    /// Canonical epoch-microsecond timestamp, appended after the legacy fields.
+    /// Consumers must be upgraded before producers because MessagePack structs
+    /// are encoded as positional tuples.
+    pub time_us: u64,
 }
 
 #[cfg(test)]
