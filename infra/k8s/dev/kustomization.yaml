@@ -6,7 +6,11 @@ resources:
   - ../base/aggregators
   - infra.yaml
   - aggregator-storage.yaml
+  - merger.yaml
 configMapGenerator:
+  - name: merger-config
+    files:
+      - config.yaml=merger-config.yaml
   - name: ingestor-binance-config
     files:
       - config.yaml=ingestor-binance.yaml

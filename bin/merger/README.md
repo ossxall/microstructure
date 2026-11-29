@@ -11,22 +11,22 @@ Start Redis, Pulsar, and QuestDB:
 docker compose -f infra/local/infra.yaml up -d
 ```
 
-Then run the consumer from the repository root:
+Run the consumer from the repository root:
 
 ```sh
-cp bin/merger/.env.example bin/merger/.env.dev
 cargo run --manifest-path bin/merger/Cargo.toml
 ```
 
-The service reads `.env.dev` from this directory when it exists. Process
-environment variables take precedence.
+Development uses `bin/merger/config.dev.yaml`. To load another file, set
+`MERGER_CONFIG_PATH` to its path. Kubernetes sets this to the mounted
+production `config.yaml`.
 
 ## Topics and message format
 
 The consumer uses a durable `Shared` subscription on the `public/default`
 namespace and discovers every topic matching `ticks-*`. It starts at the
 earliest position only when that durable subscription is first created;
-subsequent starts continue from its saved cursor. `PULSAR_SUBSCRIPTION` must
+subsequent starts continue from its saved cursor. `pulsar_subscription` must
 remain stable between restarts to keep the broker cursor.
 
 Pulsar does not retain messages on topics with no subscriptions by default.
@@ -78,12 +78,12 @@ For each batch the merger:
 
 1. Checks tick identities in Redis.
 2. Writes new ticks to QuestDB and waits for a local-durable acknowledgement.
-3. Marks persisted identities in Redis with `REDIS_TTL_SECONDS`.
+3. Marks persisted identities in Redis with `redis_ttl_seconds`.
 4. Acknowledges the Pulsar message.
 
 On an error, the Pulsar message is negatively acknowledged and retried; after
-`PULSAR_MAX_REDELIVER_COUNT` attempts it is routed to
-`PULSAR_DEAD_LETTER_TOPIC`. The Redis keys are a bounded fast-path cache, not
+`pulsar_max_redeliver_count` attempts it is routed to
+`pulsar_dead_letter_topic`. The Redis keys are a bounded fast-path cache, not
 the correctness boundary: the QuestDB table also has `DEDUP UPSERT KEYS
 (time, source, symbol, id)`, covering crashes between database writes, Redis
 updates, and Pulsar acknowledgements.
@@ -93,7 +93,7 @@ there are not automatically replayed; inspect and correct the cause before
 replaying them, and retain the DLQ long enough for investigation. A QuestDB
 restore to an older snapshot while Redis retains newer deduplication keys can
 cause replayed ticks to be skipped; after such a restore, clear the merger's
-Redis deduplication keys (or use a fresh `REDIS_KEY_PREFIX`) before replaying.
+Redis deduplication keys (or use a fresh `redis_key_prefix`) before replaying.
 
 Inspect the DLQ backlog with:
 
@@ -102,24 +102,30 @@ pulsar-admin topics stats persistent://public/default/merger-dead-letter
 ```
 
 QuestDB's client-side store-and-forward queue is enabled with periodic disk
-sync. Keep `QUESTDB_SF_DIR` on persistent storage. The QuestDB service in
+sync. Keep `questdb_sf_dir` on persistent storage. The QuestDB service in
 `infra/local/infra.yaml` enables `cairo.commit.mode=adaptive`, which is required
 for `request_durable_ack=local`. QuestDB data itself is persisted in the
 `questdb-data` Docker volume.
 
 ## Configuration
 
-| Variable | Default | Purpose |
+The service reads one YAML file. The development defaults are in
+`bin/merger/config.dev.yaml`; the production example is
+`infra/k8s/prod/merger-config.example.yaml`.
+
+| YAML key | Development value | Purpose |
 | --- | --- | --- |
-| `PULSAR_URL` | `pulsar://localhost:6650` | Pulsar broker address |
-| `PULSAR_SUBSCRIPTION` | `tick-persistence` | Durable consumer subscription |
-| `PULSAR_MAX_REDELIVER_COUNT` | `10` | Attempts before routing to the DLQ |
-| `PULSAR_DEAD_LETTER_TOPIC` | `persistent://public/default/merger-dead-letter` | Poison-message topic |
-| `REDIS_URL` | `redis://localhost:6379/0` | Redis connection |
-| `REDIS_KEY_PREFIX` | `merger:tick:v2` | Prefix for hashed trade identities |
-| `REDIS_TTL_SECONDS` | `2592000` | Redis dedup-cache lifetime |
-| `QUESTDB_CONNECT` | `ws::addr=localhost:9000` | QuestDB QWP connection string; may include authentication/TLS options |
-| `QUESTDB_SF_DIR` | `./data/questdb-sf` | Persistent client store-and-forward directory, relative to `bin/merger` |
+| `pulsar_url` | `pulsar://localhost:6650` | Pulsar broker address |
+| `pulsar_subscription` | `tick-persistence` | Durable consumer subscription |
+| `pulsar_max_redeliver_count` | `10` | Attempts before routing to the DLQ |
+| `pulsar_dead_letter_topic` | `persistent://public/default/merger-dead-letter` | Poison-message topic |
+| `redis_url` | `redis://localhost:6379/0` | Redis connection |
+| `redis_key_prefix` | `merger:tick:v1` | Prefix for hashed trade identities |
+| `redis_ttl_seconds` | `2592000` | Redis dedup-cache lifetime |
+| `questdb_connect` | `ws::addr=localhost:9000` | QuestDB QWP connection string; may include authentication/TLS options |
+| `questdb_sf_dir` | `./data/questdb-sf` | Persistent client store-and-forward directory, relative to `bin/merger` |
+| `health_addr` | `127.0.0.1:8081` | HTTP health endpoint bind address |
+| `log_level` | `info` | Tracing filter |
 
 The merger creates the `ticks` table at startup using
 [`infra/sql/questdb_ticks.sql`](../../infra/sql/questdb_ticks.sql). QuestDB's
@@ -128,4 +134,67 @@ price/quantity and the original `is_buyer_maker` byte value.
 
 The service manages QuestDB's `sf_dir`, `sf_durability`,
 `request_durable_ack`, and sender-pool options itself; do not set those in
-`QUESTDB_CONNECT`.
+`questdb_connect`.
+
+## Production on Kubernetes
+
+The production Kustomize overlay deploys the merger as a two-replica
+`StatefulSet`. Each replica has its own persistent volume for QuestDB's
+store-and-forward queue; the replicas share the durable Pulsar subscription.
+The overlay assumes a default `StorageClass` that supports `ReadWriteOnce`
+volumes and uses 20 GiB per replica. Adjust the claim size and resource requests
+to your measured traffic and outage window.
+
+Build and publish the versioned image to the registry configured in
+`infra/k8s/prod/kustomization.yaml`:
+
+```sh
+docker build -f bin/merger/Dockerfile \
+  -t registry.example.com/microstructure/merger:0.1.0 .
+docker push registry.example.com/microstructure/merger:0.1.0
+```
+
+Kubernetes mounts the complete production YAML from a Secret at
+`/etc/merger/config.yaml`; the manifest points `MERGER_CONFIG_PATH` there.
+Create the Secret from a protected copy of the example, filling in the real
+service addresses and credentials. Do not commit the populated file:
+
+```sh
+cp infra/k8s/prod/merger-config.example.yaml /secure/path/config.yaml
+chmod 600 /secure/path/config.yaml
+kubectl -n default create secret generic merger-config \
+  --from-file=config.yaml=/secure/path/config.yaml
+```
+
+URL-encode special characters in Redis credentials.
+
+The Redis client is built with Rustls support for `rediss://`. Use TLS for
+QuestDB with `wss::`; both clients validate certificates against the container
+CA bundle. The merger currently has no Pulsar token-auth configuration; the
+example Pulsar endpoint uses TLS without client credentials. Do not expose
+Pulsar, Redis, or QuestDB publicly.
+
+For the Kubernetes development stack, `infra/k8s/dev/kustomization.yaml`
+generates a ConfigMap from `infra/k8s/dev/merger-config.yaml` and mounts it as
+`/etc/merger/config.yaml`. Run `skaffold dev` to build/load the merger image and
+deploy it with the development Redis, Pulsar, and QuestDB services. The dev
+overlay uses its own Pulsar subscription, dead-letter topic, and Redis key
+prefix so it does not consume or deduplicate the production stream.
+
+Configure and verify Pulsar retention for `public/default` before starting the
+ingestors, and create/monitor the dead-letter topic according to your broker's
+policy. Apply and check the rollout:
+
+```sh
+kubectl apply -k infra/k8s/prod
+kubectl -n default rollout status statefulset/merger
+kubectl -n default get pods,pvc -l app=merger
+```
+
+Keep `pulsar_subscription` stable across releases. `/livez` and `/readyz` health
+probes listen on `health_addr` (production default `0.0.0.0:8081`); readiness turns
+on after the initial QuestDB, Redis, and Pulsar setup succeeds. Monitor merger
+logs, Pulsar consumer/DLQ backlog, Redis, QuestDB, and each replica's PVC
+capacity. The `registry.example.com` and `*.example.net` values are deployment
+placeholders and must be replaced with your actual registry and service
+addresses before production use.

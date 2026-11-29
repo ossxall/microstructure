@@ -13,9 +13,11 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
 use std::{
-    env,
+    env, fs,
+    net::SocketAddr,
     path::{Path, PathBuf},
 };
 
@@ -30,58 +32,104 @@ pub struct Config {
     pub redis_ttl_seconds: u64,
     pub questdb_connect: String,
     pub questdb_sf_dir: PathBuf,
+    pub health_addr: SocketAddr,
+    pub log_level: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    pulsar_url: String,
+    pulsar_subscription: String,
+    pulsar_max_redeliver_count: usize,
+    pulsar_dead_letter_topic: String,
+    redis_url: String,
+    redis_key_prefix: String,
+    redis_ttl_seconds: u64,
+    questdb_connect: String,
+    questdb_sf_dir: String,
+    health_addr: String,
+    log_level: String,
 }
 
 impl Config {
-    pub fn from_env() -> Result<Self> {
-        let env_dev_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(".env.dev");
-        if env_dev_path.is_file() {
-            dotenvy::from_path(&env_dev_path)
-                .with_context(|| format!("Failed to load {}", env_dev_path.display()))?;
-        }
+    pub fn from_file() -> Result<Self> {
+        let config_path = match env::var_os("MERGER_CONFIG_PATH") {
+            Some(path) if path.is_empty() => bail!("MERGER_CONFIG_PATH cannot be empty"),
+            Some(path) => PathBuf::from(path),
+            None => Path::new(env!("CARGO_MANIFEST_DIR")).join("config.dev.yaml"),
+        };
 
-        let questdb_sf_dir = PathBuf::from(read("QUESTDB_SF_DIR", "./data/questdb-sf"));
+        Self::from_path(&config_path)
+    }
+
+    fn from_path(config_path: &Path) -> Result<Self> {
+        let contents = fs::read_to_string(config_path)
+            .with_context(|| format!("Failed to read {}", config_path.display()))?;
+        Self::parse(&contents).with_context(|| format!("Invalid {}", config_path.display()))
+    }
+
+    fn parse(contents: &str) -> Result<Self> {
+        let file: FileConfig = serde_yaml_ng::from_str(contents).context("Failed to parse YAML")?;
+        Self::from_config(file)
+    }
+
+    fn from_config(file: FileConfig) -> Result<Self> {
+        let questdb_sf_dir = PathBuf::from(file.questdb_sf_dir.trim());
         let questdb_sf_dir = if questdb_sf_dir.is_absolute() {
             questdb_sf_dir
         } else {
             Path::new(env!("CARGO_MANIFEST_DIR")).join(questdb_sf_dir)
         };
+        let health_addr: SocketAddr = file
+            .health_addr
+            .trim()
+            .parse()
+            .context("health_addr must be an IP address and port")?;
+        if health_addr.port() == 0 {
+            bail!("health_addr must use a non-zero port");
+        }
 
         let config = Self {
-            pulsar_url: read("PULSAR_URL", "pulsar://localhost:6650"),
-            pulsar_subscription: read("PULSAR_SUBSCRIPTION", "tick-persistence"),
-            pulsar_max_redeliver_count: read_parse("PULSAR_MAX_REDELIVER_COUNT", 10)?,
-            pulsar_dead_letter_topic: read(
-                "PULSAR_DEAD_LETTER_TOPIC",
-                "persistent://public/default/merger-dead-letter",
-            ),
-            redis_url: read("REDIS_URL", "redis://localhost:6379/0"),
-            redis_key_prefix: read("REDIS_KEY_PREFIX", "merger:tick:v2"),
-            redis_ttl_seconds: read_parse("REDIS_TTL_SECONDS", 30 * 24 * 60 * 60)?,
-            questdb_connect: read("QUESTDB_CONNECT", "ws::addr=localhost:9000"),
+            pulsar_url: file.pulsar_url.trim().to_string(),
+            pulsar_subscription: file.pulsar_subscription.trim().to_string(),
+            pulsar_max_redeliver_count: file.pulsar_max_redeliver_count,
+            pulsar_dead_letter_topic: file.pulsar_dead_letter_topic.trim().to_string(),
+            redis_url: file.redis_url.trim().to_string(),
+            redis_key_prefix: file.redis_key_prefix.trim().to_string(),
+            redis_ttl_seconds: file.redis_ttl_seconds,
+            questdb_connect: file.questdb_connect.trim().to_string(),
             questdb_sf_dir,
+            health_addr,
+            log_level: file.log_level.trim().to_string(),
         };
 
+        if config.pulsar_url.is_empty() {
+            bail!("pulsar_url cannot be empty");
+        }
         if config.pulsar_subscription.trim().is_empty() {
-            bail!("PULSAR_SUBSCRIPTION cannot be empty");
+            bail!("pulsar_subscription cannot be empty");
         }
         if config.pulsar_dead_letter_topic.trim().is_empty() {
-            bail!("PULSAR_DEAD_LETTER_TOPIC cannot be empty");
+            bail!("pulsar_dead_letter_topic cannot be empty");
         }
         if config.pulsar_max_redeliver_count == 0 {
-            bail!("PULSAR_MAX_REDELIVER_COUNT must be greater than zero");
+            bail!("pulsar_max_redeliver_count must be greater than zero");
         }
         if config.redis_ttl_seconds == 0 {
-            bail!("REDIS_TTL_SECONDS must be greater than zero");
+            bail!("redis_ttl_seconds must be greater than zero");
         }
         if config.redis_key_prefix.trim().is_empty() {
-            bail!("REDIS_KEY_PREFIX cannot be empty");
+            bail!("redis_key_prefix cannot be empty");
+        }
+        if config.redis_url.is_empty() {
+            bail!("redis_url cannot be empty");
         }
         let questdb_connect = config.questdb_connect.trim();
         if !(questdb_connect.starts_with("ws::") || questdb_connect.starts_with("wss::"))
             || questdb_connect.contains('\n')
         {
-            bail!("QUESTDB_CONNECT must be a QuestDB ws:: or wss:: connection string");
+            bail!("questdb_connect must be a QuestDB ws:: or wss:: connection string");
         }
         for option in questdb_connect
             .split(';')
@@ -102,7 +150,7 @@ impl Config {
                     | "sender_pool_max"
             ) {
                 bail!(
-                    "QUESTDB_CONNECT cannot override merger-managed option {}",
+                    "questdb_connect cannot override merger-managed option {}",
                     option_name
                 );
             }
@@ -110,29 +158,75 @@ impl Config {
         if config.questdb_sf_dir.as_os_str().is_empty()
             || config.questdb_sf_dir.to_string_lossy().contains(';')
         {
-            bail!("QUESTDB_SF_DIR must be a non-empty path without semicolons");
+            bail!("questdb_sf_dir must be a non-empty path without semicolons");
+        }
+        if config.log_level.is_empty() {
+            bail!("log_level cannot be empty");
         }
 
         Ok(config)
     }
 }
 
-fn read(name: &str, default: &str) -> String {
-    env::var(name)
-        .map(|value| value.trim().to_string())
-        .unwrap_or_else(|_| default.to_string())
-}
+#[cfg(test)]
+mod tests {
+    use super::Config;
 
-fn read_parse<T>(name: &str, default: T) -> Result<T>
-where
-    T: std::str::FromStr,
-    T::Err: std::fmt::Display,
-{
-    match env::var(name) {
-        Ok(value) => value
-            .trim()
-            .parse()
-            .map_err(|error| anyhow!("Invalid {name}: {error}")),
-        Err(_) => Ok(default),
+    #[test]
+    fn parses_development_yaml() {
+        let config = Config::parse(include_str!("../config.dev.yaml")).unwrap();
+
+        assert_eq!(config.pulsar_url, "pulsar://localhost:6650");
+        assert_eq!(config.pulsar_subscription, "tick-persistence");
+        assert_eq!(config.redis_url, "redis://localhost:6379/0");
+        assert_eq!(config.redis_key_prefix, "merger:tick:v1");
+        assert_eq!(config.questdb_connect, "ws::addr=localhost:9000");
+        assert_eq!(config.health_addr.to_string(), "127.0.0.1:8081");
+        assert_eq!(config.log_level, "debug");
+    }
+
+    #[test]
+    fn parses_kubernetes_development_yaml() {
+        let config =
+            Config::parse(include_str!("../../../infra/k8s/dev/merger-config.yaml")).unwrap();
+
+        assert_eq!(config.pulsar_url, "pulsar://pulsar:6650");
+        assert_eq!(config.pulsar_subscription, "tick-persistence-k8s-dev");
+        assert_eq!(config.redis_url, "redis://redis:6379/0");
+        assert_eq!(config.questdb_connect, "ws::addr=questdb:9000");
+        assert_eq!(config.health_addr.to_string(), "0.0.0.0:8081");
+    }
+
+    #[test]
+    fn parses_kubernetes_production_template() {
+        let config = Config::parse(include_str!(
+            "../../../infra/k8s/prod/merger-config.example.yaml"
+        ))
+        .unwrap();
+
+        assert_eq!(config.pulsar_url, "pulsar+ssl://pulsar.example.net:6651");
+        assert_eq!(
+            config.questdb_sf_dir,
+            std::path::PathBuf::from("/var/lib/merger/questdb-sf")
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_yaml_fields() {
+        let yaml = include_str!("../config.dev.yaml")
+            .replace("log_level: debug", "log_level: debug\nunexpected: true");
+
+        assert!(Config::parse(&yaml).is_err());
+    }
+
+    #[test]
+    fn rejects_questdb_options_managed_by_merger() {
+        let yaml = include_str!("../config.dev.yaml").replace(
+            "questdb_connect: ws::addr=localhost:9000",
+            "questdb_connect: 'ws::addr=localhost:9000;sf_dir=/tmp/other'",
+        );
+
+        let error = Config::parse(&yaml).unwrap_err();
+        assert!(error.to_string().contains("merger-managed option sf_dir"));
     }
 }

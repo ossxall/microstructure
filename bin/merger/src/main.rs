@@ -15,10 +15,11 @@
 
 mod config;
 mod dedup;
+mod health;
 mod model;
 mod persistence;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use config::Config;
 use dedup::redis_key;
 use futures_util::StreamExt;
@@ -32,16 +33,21 @@ use questdb::QuestDb;
 use redis::{AsyncCommands, aio::ConnectionManager};
 use regex::Regex;
 use std::{collections::HashMap, fs, sync::Arc, time::Duration};
+use tokio::net::TcpListener;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
-
-    let config = Config::from_env()?;
+    let config = Config::from_file()?;
+    let log_filter = EnvFilter::try_new(&config.log_level)
+        .with_context(|| format!("Invalid log_level: {}", config.log_level))?;
+    tracing_subscriber::fmt().with_env_filter(log_filter).init();
+    let health = Arc::new(health::HealthState::default());
+    let health_listener = TcpListener::bind(config.health_addr)
+        .await
+        .with_context(|| format!("Failed to bind health endpoint at {}", config.health_addr))?;
+    let mut health_task = tokio::spawn(health::serve(health_listener, Arc::clone(&health)));
     let questdb = connect_questdb(&config).await?;
     let mut redis = connect_redis(&config).await?;
     let pulsar = connect_pulsar(&config).await?;
@@ -55,9 +61,18 @@ async fn main() -> Result<()> {
         topic_count = subscribed_topics.len(),
         "Merger is listening for ingestor tick topics"
     );
+    health.set_ready(true);
 
     loop {
         tokio::select! {
+            result = &mut health_task => {
+                return match result {
+                    Ok(Ok(())) => Err(anyhow!("Health endpoint exited unexpectedly")),
+                    Ok(Err(error)) => Err(error.context("Health endpoint failed")),
+                    Err(error) => Err(anyhow!("Health endpoint task failed: {error}")),
+                };
+            }
+
             message = consumer.next() => {
                 let message = match message {
                     Some(Ok(message)) => message,
@@ -148,7 +163,7 @@ async fn connect_questdb(config: &Config) -> Result<Arc<QuestDb>> {
 }
 
 async fn connect_redis(config: &Config) -> Result<ConnectionManager> {
-    let client = redis::Client::open(config.redis_url.as_str()).context("Invalid REDIS_URL")?;
+    let client = redis::Client::open(config.redis_url.as_str()).context("Invalid redis_url")?;
     let manager = ConnectionManager::new(client)
         .await
         .context("Failed to connect to Redis")?;

@@ -1,0 +1,14 @@
+pulsar_url: pulsar+ssl://pulsar.example.net:6651
+pulsar_subscription: tick-persistence
+pulsar_max_redeliver_count: 10
+pulsar_dead_letter_topic: persistent://public/default/merger-dead-letter
+
+redis_url: rediss://USER:PASSWORD@redis.example.net:6379/0
+redis_key_prefix: merger:tick:v2
+redis_ttl_seconds: 2592000
+
+questdb_connect: "wss::addr=questdb.example.net:9000;username=USER;password=PASSWORD"
+questdb_sf_dir: /var/lib/merger/questdb-sf
+
+health_addr: 0.0.0.0:8081
+log_level: info

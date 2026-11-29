@@ -5,6 +5,7 @@ resources:
   - ../base
   - ../base/aggregators
   - aggregator-storage.yaml
+  - merger.yaml
 configMapGenerator:
   - name: ingestor-binance-config
     files:
@@ -22,6 +23,9 @@ configMapGenerator:
     files:
       - config.yaml=aggregator-dydx-btc-usd-1m.yaml
 images:
+  - name: microstructure/merger
+    newName: registry.example.com/microstructure/merger
+    newTag: "0.1.0"
   - name: microstructure/ingestor
     newName: registry.example.com/microstructure/ingestor
   - name: microstructure/aggregator

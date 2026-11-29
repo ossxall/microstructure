@@ -1,0 +1,14 @@
+pulsar_url: pulsar://pulsar:6650
+pulsar_subscription: tick-persistence-k8s-dev
+pulsar_max_redeliver_count: 10
+pulsar_dead_letter_topic: persistent://public/default/merger-dead-letter-k8s-dev
+
+redis_url: redis://redis:6379/0
+redis_key_prefix: merger:k8s-dev:tick:v2
+redis_ttl_seconds: 2592000
+
+questdb_connect: ws::addr=questdb:9000
+questdb_sf_dir: /var/lib/merger/questdb-sf
+
+health_addr: 0.0.0.0:8081
+log_level: debug

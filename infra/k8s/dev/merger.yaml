@@ -1,0 +1,104 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: merger
+spec:
+  clusterIP: None
+  selector:
+    app: merger
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: merger
+spec:
+  serviceName: merger
+  replicas: 1
+  selector:
+    matchLabels:
+      app: merger
+  template:
+    metadata:
+      labels:
+        app: merger
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: merger
+          image: microstructure/merger:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: MERGER_CONFIG_PATH
+              value: /etc/merger/config.yaml
+          ports:
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+          startupProbe:
+            httpGet:
+              path: /livez
+              port: health
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: health
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: config
+              mountPath: /etc/merger
+              readOnly: true
+            - name: questdb-sf
+              mountPath: /var/lib/merger
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: config
+          configMap:
+            name: merger-config
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: questdb-sf
+        labels:
+          app: merger
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 2Gi
