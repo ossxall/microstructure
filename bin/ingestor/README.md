@@ -27,18 +27,18 @@ it defaults to the configured port:
 INGESTOR_HEALTH_PORT=9090 cargo run --manifest-path bin/ingestor/Cargo.toml
 ```
 
-Keep `infra.yaml` separate. Start its dependencies independently from the
-repository root before running the ingestor:
+Keep `infra/local/infra.yaml` separate. Start its dependencies independently
+from the repository root before running the ingestor:
 
 ```sh
-docker compose -f infra.yaml up -d
+docker compose -f infra/local/infra.yaml up -d
 cargo run --manifest-path bin/ingestor/Cargo.toml
 ```
 
 The dev Compose service also expects this infrastructure to be running. It uses
-host networking to reach the broker published by `infra.yaml`. Avoid running
-the Compose `ingestor` service at the same time as `cargo run`; both use the
-same `INGESTOR_HEALTH_PORT` by default.
+host networking to reach the broker published by `infra/local/infra.yaml`. Avoid
+running the Compose `ingestor` service at the same time as `cargo run`; both use
+the same `INGESTOR_HEALTH_PORT` by default.
 
 Edit the selected YAML fields `environment`, `source`, `symbols`, `pulsar_url`,
 and `health_addr` directly. `symbols` is a YAML list, not a comma-separated
@@ -58,9 +58,9 @@ source independently:
 kubectl delete deployment ingestor-dydx -n default
 ```
 
-The dev overlay also includes `infra.yaml`, which deploys Redis, QuestDB, Oxia,
-BookKeeper, and Pulsar, then initializes Pulsar's `public/default` namespace.
-Choose an environment and apply:
+The dev overlay also includes `infra/k8s/dev/infra.yaml`, which deploys Redis,
+QuestDB, Oxia, BookKeeper, and Pulsar, then initializes Pulsar's `public/default`
+namespace. Choose an environment and apply:
 
 ```sh
 kubectl apply -k infra/k8s/dev
@@ -141,13 +141,14 @@ connection address, which is set in `pulsar_url` (for example,
 ## Docker Compose deployment
 
 The root `compose.yaml` selects `compose.dev.yaml` or `compose.prod.yaml` from
-`APP_ENV` (defaults to `dev`). `infra.yaml` remains a separate Compose project.
+`APP_ENV` (defaults to `dev`). `infra/local/infra.yaml` remains a separate
+Compose project.
 
-For development, start `infra.yaml` separately, then run one ingestor replica
-using `bin/ingestor/config.dev.yaml`:
+For development, start `infra/local/infra.yaml` separately, then run one
+ingestor replica using `bin/ingestor/config.dev.yaml`:
 
 ```sh
-docker compose -f infra.yaml up -d
+docker compose -f infra/local/infra.yaml up -d
 APP_ENV=dev INGESTOR_HEALTH_PORT=8081 docker compose up -d --build
 ```
 
@@ -214,3 +215,10 @@ enough to exhaust the in-memory buffers, the ingestor cannot backfill the missin
 trades. Use rolling deployments that keep at least one replica connected, and
 alert on replica count, subscription failures, reconnects, and sustained Pulsar
 retries.
+
+Pulsar namespace retention protects messages after publication when the merger
+has not subscribed yet; it does not recover trades the ingestor never received
+from the exchange. Invalid or unsupported trade messages are logged and skipped.
+A lossless feed across source WebSocket disconnects requires source-supported
+backfill or a durable source cursor/WAL, neither of which this WebSocket
+ingestor currently provides.

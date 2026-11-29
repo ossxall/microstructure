@@ -8,7 +8,7 @@ them with Redis, and persists them in QuestDB.
 Start Redis, Pulsar, and QuestDB:
 
 ```sh
-docker compose -f infra.yaml up -d
+docker compose -f infra/local/infra.yaml up -d
 ```
 
 Then run the consumer from the repository root:
@@ -25,10 +25,27 @@ environment variables take precedence.
 
 The consumer uses a durable `Shared` subscription on the `public/default`
 namespace and discovers every topic matching `ticks-*`. It starts at the
-earliest message position, so a newly created subscription can drain ticks
-published before the merger started. `PULSAR_SUBSCRIPTION` must remain stable
-between restarts to keep the broker cursor. The namespace is rescanned every
-30 seconds so topics created while the merger is running are added too.
+earliest position only when that durable subscription is first created;
+subsequent starts continue from its saved cursor. `PULSAR_SUBSCRIPTION` must
+remain stable between restarts to keep the broker cursor.
+
+Pulsar does not retain messages on topics with no subscriptions by default.
+Therefore, a new subscription cannot recover messages that Pulsar has already
+deleted. Configure namespace retention before starting ingestors so messages
+published before the merger subscribes—including messages on newly discovered
+topics—remain available during the discovery interval. The dev infrastructure
+sets retention to 24 hours or 10 GiB per topic, whichever limit is reached
+first; adjust both limits to match the expected outage window and traffic. For
+an external/prod Pulsar namespace, configure and verify retention separately:
+
+```sh
+pulsar-admin namespaces set-retention public/default --time 24h --size 10G
+pulsar-admin namespaces get-retention public/default
+```
+
+The namespace is rescanned every 30 seconds so topics created while the merger
+is running are added too. Retention is a bounded buffer, not a substitute for
+source backfill or indefinite message storage.
 
 Messages use the same MessagePack envelope as the ingestor:
 
@@ -71,10 +88,23 @@ the correctness boundary: the QuestDB table also has `DEDUP UPSERT KEYS
 (time, source, symbol, id)`, covering crashes between database writes, Redis
 updates, and Pulsar acknowledgements.
 
+Monitor the dead-letter topic and alert on a non-zero backlog. Messages routed
+there are not automatically replayed; inspect and correct the cause before
+replaying them, and retain the DLQ long enough for investigation. A QuestDB
+restore to an older snapshot while Redis retains newer deduplication keys can
+cause replayed ticks to be skipped; after such a restore, clear the merger's
+Redis deduplication keys (or use a fresh `REDIS_KEY_PREFIX`) before replaying.
+
+Inspect the DLQ backlog with:
+
+```sh
+pulsar-admin topics stats persistent://public/default/merger-dead-letter
+```
+
 QuestDB's client-side store-and-forward queue is enabled with periodic disk
 sync. Keep `QUESTDB_SF_DIR` on persistent storage. The QuestDB service in
-`infra.yaml` enables `cairo.commit.mode=adaptive`, which is required for
-`request_durable_ack=local`. QuestDB data itself is persisted in the
+`infra/local/infra.yaml` enables `cairo.commit.mode=adaptive`, which is required
+for `request_durable_ack=local`. QuestDB data itself is persisted in the
 `questdb-data` Docker volume.
 
 ## Configuration

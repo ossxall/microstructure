@@ -2,8 +2,8 @@
 # https://pulsar.apache.org/docs/5.0.x/deploy-docker/
 # Advertises localhost so clients running on the host can follow broker discovery.
 #
-# Start with: docker compose -f infra.yaml up -d
-# Stop with:  docker compose -f infra.yaml down
+# Start with: docker compose -f infra/local/infra.yaml up -d
+# Stop with:  docker compose -f infra/local/infra.yaml down
 services:
   redis:
     image: redis:7.4.12-alpine
@@ -99,6 +99,8 @@ services:
       managedLedgerDefaultWriteQuorum: 1
       managedLedgerDefaultAckQuorum: 1
       maxMessageSize: 67108864
+      defaultRetentionTimeInMinutes: 1440
+      defaultRetentionSizeInMB: 10240
     ports:
       - "6650:6650"
       - "8080:8080"
@@ -106,6 +108,39 @@ services:
       - bash
       - -c
       - bin/apply-config-from-env.py conf/broker.conf && exec bin/pulsar broker
+
+  initialize-pulsar-namespace:
+    image: apachepulsar/pulsar:5.0.1
+    depends_on:
+      broker:
+        condition: service_started
+    restart: on-failure
+    environment:
+      PULSAR_RETENTION_TIME: ${PULSAR_RETENTION_TIME:-24h}
+      PULSAR_RETENTION_SIZE: ${PULSAR_RETENTION_SIZE:-10G}
+    command:
+      - bash
+      - -lc
+      - |
+        until (echo > /dev/tcp/broker/8080) >/dev/null 2>&1; do
+          sleep 2
+        done
+
+        if ! bin/pulsar-admin --admin-url http://broker:8080 tenants get public >/dev/null 2>&1; then
+          bin/pulsar-admin --admin-url http://broker:8080 \
+            tenants create public --allowed-clusters cluster-a
+        fi
+
+        namespaces="$$(bin/pulsar-admin --admin-url http://broker:8080 namespaces list public)"
+        if ! printf '%s\n' "$$namespaces" | grep -Fq 'public/default'; then
+          bin/pulsar-admin --admin-url http://broker:8080 \
+            namespaces create public/default --clusters cluster-a
+        fi
+
+        bin/pulsar-admin --admin-url http://broker:8080 namespaces set-retention \
+          public/default \
+          --time "$$PULSAR_RETENTION_TIME" \
+          --size "$$PULSAR_RETENTION_SIZE"
 
 volumes:
   redis-data:

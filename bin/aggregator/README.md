@@ -152,10 +152,11 @@ gap checks; non-numeric IDs are preserved verbatim in both the identity section
 and `raw_ticks`.
 
 Serialized Pulsar payload sizes depend on the number of raw ticks retained in a
-bar. The development broker in `infra.yaml` allows messages up to 64 MiB via
-`maxMessageSize`, and BookKeeper accepts the corresponding frame size. External
-deployments must raise both limits above the largest encoded bar event. Set the
-aggregator log filter to `debug` to record each encoded event's byte size.
+bar. The development broker in `infra/local/infra.yaml` allows messages up to
+64 MiB via `maxMessageSize`, and BookKeeper accepts the corresponding frame
+size. External deployments must raise both limits above the largest encoded bar
+event. Set the aggregator log filter to `debug` to record each encoded event's
+byte size.
 
 Because the source table has no receive timestamp, `REPROCESS_MINUTES` is the
 late-tick correction horizon, not a proof that arbitrarily late arrivals have

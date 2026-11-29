@@ -237,7 +237,7 @@ spec:
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: initialize-pulsar-namespace
+  name: initialize-pulsar-namespace-v2
 spec:
   backoffLimit: 10
   template:
@@ -249,6 +249,10 @@ spec:
           env:
             - name: PULSAR_MEM
               value: "-Xms128m -Xmx256m -XX:MaxDirectMemorySize=256m"
+            - name: PULSAR_RETENTION_TIME
+              value: "24h"
+            - name: PULSAR_RETENTION_SIZE
+              value: "10G"
           command:
             - bash
             - -lc
@@ -267,6 +271,11 @@ spec:
                 bin/pulsar-admin --admin-url http://pulsar:8080 \
                   namespaces create public/default --clusters cluster-a
               fi
+
+              bin/pulsar-admin --admin-url http://pulsar:8080 namespaces set-retention \
+                public/default \
+                --time "$PULSAR_RETENTION_TIME" \
+                --size "$PULSAR_RETENTION_SIZE"
 ---
 apiVersion: v1
 kind: Service
@@ -414,6 +423,10 @@ spec:
               value: "1"
             - name: maxMessageSize
               value: "67108864"
+            - name: defaultRetentionTimeInMinutes
+              value: "1440"
+            - name: defaultRetentionSizeInMB
+              value: "10240"
             - name: PULSAR_MEM
               value: "-Xms512m -Xmx512m -XX:MaxDirectMemorySize=512m"
           command:
