@@ -17,15 +17,18 @@ configMapGenerator:
   - name: ingestor-dydx-config
     files:
       - config.yaml=ingestor-dydx.yaml
+  - name: ingestor-hyperliquid-config
+    files:
+      - config.yaml=ingestor-hyperliquid.yaml
   - name: aggregator-binance-btcusdt-1m-config
     files:
       - config.yaml=aggregator-binance-btcusdt-1m.yaml
-  - name: aggregator-binance-adausdt-1m-config
-    files:
-      - config.yaml=aggregator-binance-adausdt-1m.yaml
   - name: aggregator-dydx-btc-usd-1m-config
     files:
       - config.yaml=aggregator-dydx-btc-usd-1m.yaml
+  - name: aggregator-hyperliquid-btc-1m-config
+    files:
+      - config.yaml=aggregator-hyperliquid-btc-1m.yaml
 patches:
   - target:
       kind: Deployment
@@ -45,13 +48,3 @@ patches:
                     value: ws::addr=questdb:9000
                   - name: PULSAR_URL
                     value: pulsar://pulsar:6650
-  - target:
-      kind: Deployment
-      name: aggregator-binance-adausdt-1m
-    patch: |-
-      apiVersion: apps/v1
-      kind: Deployment
-      metadata:
-        name: aggregator-binance-adausdt-1m
-      spec:
-        replicas: 0

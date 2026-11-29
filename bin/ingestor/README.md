@@ -40,10 +40,11 @@ string. The dev file uses the local Pulsar broker.
 
 ## Kubernetes: independent source deployments
 
-`infra/k8s/base` contains one `Deployment` per source: `ingestor-binance` and
-`ingestor-dydx`. Each has two identical replicas for redundancy. The
-`infra/k8s/dev` and `infra/k8s/prod` overlays provide an independent symbol list
-and generated ConfigMap for each source. Each replica of a Deployment publishes
+`infra/k8s/base` contains one `Deployment` per source: `ingestor-binance`,
+`ingestor-dydx`, and `ingestor-hyperliquid`. Each has two identical replicas
+for redundancy. The `infra/k8s/dev` and `infra/k8s/prod` overlays provide an
+independent symbol list and generated ConfigMap for each source. Each replica
+of a Deployment publishes
 the same topics; the merger deduplicates their repeated trades. To remove a
 source independently:
 
@@ -72,25 +73,27 @@ therefore share a namespace when applied to the same cluster.
 Dev ingestors connect to the in-cluster Pulsar service at `pulsar:6650`.
 Kustomize generates a versioned ConfigMap for each source, so applying after
 editing its config triggers a rollout of only that Deployment. Both overlays
-include both source deployments; applying an overlay again will recreate a
+include all source deployments; applying an overlay again will recreate a
 Deployment that was manually deleted. When migrating from the old numbered
-Deployments or former StatefulSet, apply the new overlay first and wait for both
-source deployments to become ready. Then remove the old workloads; this avoids a
-feed gap, and any temporary duplicate Binance ticks are deduplicated by the
+Deployments or former StatefulSet, apply the new overlay first and wait for the
+source deployments to become ready. Then remove the old workloads; this avoids
+a feed gap, and any temporary duplicate Binance ticks are deduplicated by the
 merger:
 
 ```sh
 kubectl rollout status deployment/ingestor-binance -n default
 kubectl rollout status deployment/ingestor-dydx -n default
+kubectl rollout status deployment/ingestor-hyperliquid -n default
 kubectl delete deployment ingestor-0 ingestor-1 -n default --ignore-not-found
 kubectl delete statefulset/ingestor service/ingestor-headless -n default \
   --ignore-not-found
 ```
 
 The checked-in dev overlay runs Binance for `BTCUSDT`, `ETHUSDT`, and `SOLUSDT`,
-and dYdX for `BTC-USD`. The prod overlay runs Binance for `BTCUSDT`, `ADAUSDT`,
-`ETHUSDT`, and `SOLUSDT`, and dYdX for `BTC-USD`. Adjust each source's symbol
-list independently in its overlay.
+dYdX for `BTC-USD`, and Hyperliquid for `BTC`. The prod overlay runs Binance for
+`BTCUSDT`, `ADAUSDT`, `ETHUSDT`, and `SOLUSDT`, dYdX for `BTC-USD`, and
+Hyperliquid for `BTC` and `ETH`. Adjust each source's symbol list independently
+in its overlay.
 
 The dev overlay stores Oxia under `/data` and uses the versioned claims
 `oxia-data-v2` and `bookkeeper-data-v2`. When upgrading an earlier local
@@ -101,9 +104,9 @@ ingestor's 30-second SIGTERM drain to finish. `/livez` is used for liveness and
 `/readyz` for readiness; readiness remains false until both the source
 subscription and Pulsar producers are ready.
 
-`source` supports `binance` and `dydx`. Production configuration must use a
-`pulsar+ssl://` endpoint. The broker must allow this service to connect without
-credentials. Each symbol is published to its own topic:
+`source` supports `binance`, `dydx`, and `hyperliquid`. Production configuration
+must use a `pulsar+ssl://` endpoint. The broker must allow this service to
+connect without credentials. Each symbol is published to its own topic:
 
 ```text
 persistent://public/default/ticks-{source}-{symbol}
@@ -127,6 +130,12 @@ With `source: dydx` and the symbol `BTC-USD`, the topic URI is:
 persistent://public/default/ticks-dydx-BTC-USD
 ```
 
+With `source: hyperliquid` and the symbol `BTC`, the topic URI is:
+
+```text
+persistent://public/default/ticks-hyperliquid-BTC
+```
+
 The topic URI identifies where messages are published. It is not the broker
 connection address, which is set in `pulsar_url` (for example,
 `pulsar://localhost:6650`).
@@ -145,9 +154,14 @@ merger before updated ingestors. The new merger accepts older messages without
   `environment: production` and must use `pulsar+ssl://...`. This service does
   not configure broker credentials.
 - `symbols` must contain 1–1024 unique symbols. Binance symbols use uppercase
-  ASCII letters and digits; dYdX symbols may also contain single hyphens.
-  Binance subscriptions are sent in one request; dYdX subscriptions are paced
-  to avoid flooding the endpoint.
+  ASCII letters and digits; dYdX symbols may also contain single hyphens;
+  Hyperliquid coin names preserve case and support `-`, `_`, `:`, `@`, and `.`.
+  Binance subscriptions are sent in one request; dYdX and Hyperliquid
+  subscriptions are paced to avoid flooding the endpoint.
+- Hyperliquid connects to the mainnet WebSocket at
+  `wss://api.hyperliquid.xyz/ws` and subscribes to the `trades` channel for each
+  configured coin. Trade IDs retain Hyperliquid's `tid`; the `(time, symbol, id)`
+  tuple matches its documented global trade key.
 - The ingestor verifies subscription acknowledgements, applies a 10-second
   connection timeout, sends WebSocket heartbeats, and reconnects with capped
   exponential backoff. Pulsar startup and transient publish failures are also

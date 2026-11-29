@@ -3,4 +3,5 @@ kind: Kustomization
 resources:
   - ingestor-binance.yaml
   - ingestor-dydx.yaml
+  - ingestor-hyperliquid.yaml
   - server.yaml

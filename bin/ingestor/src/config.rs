@@ -87,7 +87,7 @@ impl Config {
         }
 
         let source = file.source.trim().to_ascii_lowercase();
-        if !matches!(source.as_str(), "binance" | "dydx") {
+        if !matches!(source.as_str(), "binance" | "dydx" | "hyperliquid") {
             bail!("Unsupported source: {source}");
         }
 
@@ -97,7 +97,11 @@ impl Config {
             if raw_symbol.is_empty() {
                 bail!("symbols cannot contain empty entries");
             }
-            symbols.push(raw_symbol.to_ascii_uppercase());
+            symbols.push(if source == "hyperliquid" {
+                raw_symbol.to_string()
+            } else {
+                raw_symbol.to_ascii_uppercase()
+            });
         }
         if symbols.is_empty() {
             bail!("symbols must contain at least one market");
@@ -151,6 +155,9 @@ fn validate_symbols(source: &str, symbols: &[String]) -> Result<()> {
             "dydx" => symbol
                 .bytes()
                 .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'-'),
+            "hyperliquid" => symbol.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'@' | b'.')
+            }),
             _ => false,
         };
         let valid_dydx_shape = source != "dydx"
@@ -174,6 +181,7 @@ fn validate_symbols(source: &str, symbols: &[String]) -> Result<()> {
                 "dydx" => {
                     "uppercase ASCII letters, digits, and single hyphens with alphanumeric ends"
                 }
+                "hyperliquid" => "ASCII letters, digits, and the characters - _ : @ .",
                 _ => "a supported source-specific format",
             };
             bail!(
@@ -224,6 +232,10 @@ mod tests {
         assert!(validate_symbols("binance", &["BTCUSDT".to_string()]).is_ok());
         assert!(validate_symbols("binance", &["BTC-USD".to_string()]).is_err());
         assert!(validate_symbols("dydx", &["BTC-USD".to_string()]).is_ok());
+        assert!(validate_symbols("hyperliquid", &["BTC".to_string()]).is_ok());
+        assert!(validate_symbols("hyperliquid", &["xyz:NVDA".to_string()]).is_ok());
+        assert!(validate_symbols("hyperliquid", &["@107".to_string()]).is_ok());
+        assert!(validate_symbols("hyperliquid", &["BTC/USDC".to_string()]).is_err());
         assert!(validate_symbols("dydx", &["-BTC".to_string()]).is_err());
         assert!(validate_symbols("dydx", &["BTC--USD".to_string()]).is_err());
         assert!(validate_symbols("binance", &["BTC/USDT".to_string()]).is_err());
@@ -254,6 +266,22 @@ health_addr: "127.0.0.1:8081"
     }
 
     #[test]
+    fn hyperliquid_config_preserves_coin_case() {
+        let config = Config::parse(
+            r#"
+environment: development
+source: hyperliquid
+symbols: [BTC, xyz:NVDA, "@107"]
+pulsar_url: pulsar://localhost:6650
+health_addr: "127.0.0.1:8081"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(config.symbols, ["BTC", "xyz:NVDA", "@107"]);
+    }
+
+    #[test]
     fn local_config_file_is_valid() {
         let dev = Config::from_file_for("dev").unwrap();
         assert_eq!(dev.environment, "development");
@@ -268,6 +296,12 @@ health_addr: "127.0.0.1:8081"
             .join("../../infra/k8s/prod/ingestor-binance.yaml");
         let config = Config::from_path(&config_path, None).unwrap();
         assert_eq!(config.environment, "production");
+
+        let hyperliquid_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../infra/k8s/prod/ingestor-hyperliquid.yaml");
+        let hyperliquid = Config::from_path(&hyperliquid_path, None).unwrap();
+        assert_eq!(hyperliquid.source, "hyperliquid");
+        assert_eq!(hyperliquid.symbols, ["BTC", "ETH"]);
     }
 
     #[test]

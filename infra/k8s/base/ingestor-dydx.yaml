@@ -3,7 +3,7 @@ kind: Deployment
 metadata:
   name: ingestor-dydx
 spec:
-  replicas: 2
+  replicas: 0
   strategy:
     type: RollingUpdate
     rollingUpdate:

@@ -1,7 +1,7 @@
 pulsar_url: pulsar://pulsar:6650
 pulsar_namespace: persistent://public/default
-source: binance
-symbol: ADAUSDT
+source: hyperliquid
+symbol: BTC
 timeframe: 1m
 questdb_connect: ws::addr=questdb:9000
 questdb_sf_dir: /data/questdb-sf

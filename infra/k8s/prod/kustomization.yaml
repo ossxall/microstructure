@@ -14,6 +14,9 @@ configMapGenerator:
   - name: ingestor-dydx-config
     files:
       - config.yaml=ingestor-dydx.yaml
+  - name: ingestor-hyperliquid-config
+    files:
+      - config.yaml=ingestor-hyperliquid.yaml
   - name: aggregator-binance-btcusdt-1m-config
     files:
       - config.yaml=aggregator-binance-btcusdt-1m.yaml
@@ -23,6 +26,9 @@ configMapGenerator:
   - name: aggregator-dydx-btc-usd-1m-config
     files:
       - config.yaml=aggregator-dydx-btc-usd-1m.yaml
+  - name: aggregator-hyperliquid-btc-1m-config
+    files:
+      - config.yaml=aggregator-hyperliquid-btc-1m.yaml
 images:
   - name: microstructure/server
     newName: registry.example.com/microstructure/server

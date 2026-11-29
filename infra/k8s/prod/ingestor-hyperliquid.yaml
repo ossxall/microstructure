@@ -1,0 +1,7 @@
+environment: production
+source: hyperliquid
+symbols:
+  - BTC
+  - ETH
+pulsar_url: pulsar+ssl://pulsar.example.net:6651
+health_addr: "0.0.0.0:8081"

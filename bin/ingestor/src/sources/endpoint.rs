@@ -15,7 +15,9 @@
 
 use crate::{
     models::Tick,
-    sources::{binance::parse_binance_trade, dydx::parse_dydx_trade},
+    sources::{
+        binance::parse_binance_trade, dydx::parse_dydx_trade, hyperliquid::parse_hyperliquid_trade,
+    },
 };
 use anyhow::{Result, bail};
 use futures_util::{SinkExt, stream::SplitSink};
@@ -28,6 +30,7 @@ pub fn get_source_endpoint(source: &str) -> Result<&'static str> {
     Ok(match source {
         "dydx" => "wss://indexer.dydx.trade/v4/ws",
         "binance" => "wss://fstream.binance.com/ws",
+        "hyperliquid" => "wss://api.hyperliquid.xyz/ws",
         _ => bail!("Unsupported source: {source}"),
     })
 }
@@ -74,6 +77,21 @@ pub async fn prepare_source_endpoint(
                 .await?;
         }
 
+        "hyperliquid" => {
+            for symbol in symbols
+                .split(',')
+                .map(str::trim)
+                .filter(|symbol| !symbol.is_empty())
+            {
+                let subscribe = hyperliquid_trade_subscription(symbol);
+                write
+                    .send(Message::Text(subscribe.to_string().into()))
+                    .await?;
+                // Avoid flooding the endpoint with subscription control frames.
+                sleep(Duration::from_millis(25)).await;
+            }
+        }
+
         _ => bail!("Unsupported source: {source}"),
     }
 
@@ -86,6 +104,16 @@ fn dydx_trade_subscription(symbol: &str) -> serde_json::Value {
         "channel": "v4_trades",
         "id": symbol,
         "batched": false
+    })
+}
+
+fn hyperliquid_trade_subscription(symbol: &str) -> serde_json::Value {
+    serde_json::json!({
+        "method": "subscribe",
+        "subscription": {
+            "type": "trades",
+            "coin": symbol
+        }
     })
 }
 
@@ -110,6 +138,23 @@ pub fn parse_subscription_ack(source: &str, text: &str) -> Option<String> {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_string)
         }
+        "hyperliquid"
+            if value.get("channel").and_then(serde_json::Value::as_str)
+                == Some("subscriptionResponse")
+                && value
+                    .pointer("/data/method")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("subscribe")
+                && value
+                    .pointer("/data/subscription/type")
+                    .and_then(serde_json::Value::as_str)
+                    == Some("trades") =>
+        {
+            value
+                .pointer("/data/subscription/coin")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        }
         _ => None,
     }
 }
@@ -119,13 +164,25 @@ pub fn parse_source_trade(source: &str, text: &str) -> Result<Vec<Tick>> {
     match source {
         "dydx" => parse_dydx_trade(text),
         "binance" => parse_binance_trade(text),
+        "hyperliquid" => parse_hyperliquid_trade(text),
         _ => bail!("Unsupported source: {source}"),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{dydx_trade_subscription, parse_subscription_ack};
+    use super::{
+        dydx_trade_subscription, get_source_endpoint, hyperliquid_trade_subscription,
+        parse_subscription_ack,
+    };
+
+    #[test]
+    fn uses_hyperliquid_mainnet_websocket_endpoint() {
+        assert_eq!(
+            get_source_endpoint("hyperliquid").unwrap(),
+            "wss://api.hyperliquid.xyz/ws"
+        );
+    }
 
     #[test]
     fn recognizes_subscription_acknowledgements() {
@@ -144,6 +201,13 @@ mod tests {
             parse_subscription_ack("dydx", r#"{"type":"error","message":"bad symbol"}"#),
             None
         );
+        assert_eq!(
+            parse_subscription_ack(
+                "hyperliquid",
+                r#"{"channel":"subscriptionResponse","data":{"method":"subscribe","subscription":{"type":"trades","coin":"xyz:NVDA"}}}"#
+            ),
+            Some("xyz:NVDA".to_string())
+        );
     }
 
     #[test]
@@ -154,5 +218,14 @@ mod tests {
         assert_eq!(message["channel"], "v4_trades");
         assert_eq!(message["id"], "BTC-USD");
         assert_eq!(message["batched"], false);
+    }
+
+    #[test]
+    fn hyperliquid_trade_subscription_uses_coin_channel() {
+        let message = hyperliquid_trade_subscription("xyz:NVDA");
+
+        assert_eq!(message["method"], "subscribe");
+        assert_eq!(message["subscription"]["type"], "trades");
+        assert_eq!(message["subscription"]["coin"], "xyz:NVDA");
     }
 }
