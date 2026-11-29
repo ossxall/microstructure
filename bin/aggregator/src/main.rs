@@ -40,7 +40,7 @@ async fn main() -> Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
-    let config = Config::from_env()?;
+    let config = Config::from_file()?;
     fs::create_dir_all(&config.questdb_sf_dir).with_context(|| {
         format!(
             "Failed to create QuestDB store-and-forward directory {}",

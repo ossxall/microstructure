@@ -15,8 +15,9 @@
 
 use aggregator::bar_store::{series_store_path, timeframe_store_path};
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::Deserialize;
 use std::{
-    env,
+    env, fs,
     path::{Path, PathBuf},
 };
 
@@ -49,27 +50,73 @@ pub struct Config {
     pub reprocess_minutes: u64,
 }
 
-impl Config {
-    pub fn from_env() -> Result<Self> {
-        let env_dev_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(".env.dev");
-        if env_dev_path.is_file() {
-            dotenvy::from_path(&env_dev_path)
-                .with_context(|| format!("Failed to load {}", env_dev_path.display()))?;
-        }
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileConfig {
+    #[serde(default = "default_pulsar_url")]
+    pulsar_url: String,
+    #[serde(default = "default_pulsar_namespace")]
+    pulsar_namespace: String,
+    source: String,
+    symbol: String,
+    #[serde(default = "default_timeframe")]
+    timeframe: String,
+    #[serde(default = "default_questdb_connect")]
+    questdb_connect: String,
+    #[serde(default = "default_questdb_sf_dir")]
+    questdb_sf_dir: String,
+    #[serde(default = "default_questdb_max_buf_size_bytes")]
+    questdb_max_buf_size_bytes: usize,
+    #[serde(default = "default_questdb_sf_max_segment_bytes")]
+    questdb_sf_max_segment_bytes: u64,
+    #[serde(default = "default_bar_store_dir")]
+    bar_store_dir: String,
+    #[serde(default = "default_bar_store_segment_bytes")]
+    bar_store_segment_bytes: u64,
+    #[serde(default = "default_id_registry_path")]
+    id_registry_path: String,
+    #[serde(default = "default_poll_interval_seconds")]
+    poll_interval_seconds: u64,
+    #[serde(default = "default_live_poll_interval_ms")]
+    live_poll_interval_ms: u64,
+    #[serde(default = "default_allowed_lateness_seconds")]
+    allowed_lateness_seconds: u64,
+    #[serde(default = "default_reprocess_minutes")]
+    reprocess_minutes: u64,
+}
 
-        let timeframe = read("AGGREGATOR_TIMEFRAME", "1m");
+impl Config {
+    pub fn from_file() -> Result<Self> {
+        let config_path = match env::var_os("AGGREGATOR_CONFIG_PATH") {
+            Some(path) if path.is_empty() => bail!("AGGREGATOR_CONFIG_PATH cannot be empty"),
+            Some(path) => PathBuf::from(path),
+            None => Path::new(env!("CARGO_MANIFEST_DIR")).join("config.dev.yaml"),
+        };
+        Self::from_path(&config_path)
+    }
+
+    fn from_path(config_path: &Path) -> Result<Self> {
+        let contents = fs::read_to_string(config_path)
+            .with_context(|| format!("Failed to read {}", config_path.display()))?;
+        let file: FileConfig = serde_yaml_ng::from_str(&contents)
+            .with_context(|| format!("Invalid {}", config_path.display()))?;
+        Self::from_config(file).with_context(|| format!("Invalid {}", config_path.display()))
+    }
+
+    fn from_config(file: FileConfig) -> Result<Self> {
+        let timeframe = file.timeframe.trim().to_string();
         let timeframe_ms = timeframe_duration_ms(&timeframe).ok_or_else(|| {
             anyhow!(
-                "AGGREGATOR_TIMEFRAME={} is not supported; use one of 1m, 5m, 15m, 30m, 1h, 4h, or 1d",
+                "timeframe={} is not supported; use one of 1m, 5m, 15m, 30m, 1h, 4h, or 1d",
                 timeframe
             )
         })?;
-        let source = read("AGGREGATOR_SOURCE", "");
-        let symbol = read("AGGREGATOR_SYMBOL", "");
-        let bar_store_base = resolve_path("AGGREGATOR_BAR_STORE_DIR", "./data/bars");
-        let registry_base = resolve_path("AGGREGATOR_ID_REGISTRY", "./data/ids.json");
+        let source = file.source.trim().to_string();
+        let symbol = file.symbol.trim().to_string();
+        let bar_store_base = resolve_path(&file.bar_store_dir);
+        let registry_base = resolve_path(&file.id_registry_path);
         let questdb_sf_dir = series_store_path(
-            &resolve_path("QUESTDB_SF_DIR", "./data/questdb-sf"),
+            &resolve_path(&file.questdb_sf_dir),
             &timeframe,
             &source,
             &symbol,
@@ -78,94 +125,82 @@ impl Config {
         let legacy_bar_store_dir = timeframe_store_path(&bar_store_base, &timeframe);
         let id_registry_path = registry_path(registry_base, &timeframe);
         let config = Self {
-            pulsar_url: read("PULSAR_URL", "pulsar://localhost:6650"),
-            pulsar_namespace: read("PULSAR_NAMESPACE", "persistent://public/default"),
+            pulsar_url: file.pulsar_url.trim().to_string(),
+            pulsar_namespace: file.pulsar_namespace.trim().to_string(),
             source,
             symbol,
             timeframe,
             timeframe_ms,
-            questdb_connect: read("QUESTDB_CONNECT", "ws::addr=localhost:9000"),
+            questdb_connect: file.questdb_connect.trim().to_string(),
             questdb_sf_dir,
-            questdb_max_buf_size_bytes: read_parse(
-                "QUESTDB_MAX_BUF_SIZE_BYTES",
-                DEFAULT_QUESTDB_MAX_BUF_SIZE_BYTES,
-            )?,
-            questdb_sf_max_segment_bytes: read_parse(
-                "QUESTDB_SF_MAX_SEGMENT_BYTES",
-                DEFAULT_QUESTDB_SF_MAX_SEGMENT_BYTES,
-            )?,
+            questdb_max_buf_size_bytes: file.questdb_max_buf_size_bytes,
+            questdb_sf_max_segment_bytes: file.questdb_sf_max_segment_bytes,
             bar_store_dir,
             legacy_bar_store_dir,
-            bar_store_segment_bytes: read_parse(
-                "AGGREGATOR_BAR_SEGMENT_BYTES",
-                DEFAULT_BAR_STORE_SEGMENT_BYTES,
-            )?,
+            bar_store_segment_bytes: file.bar_store_segment_bytes,
             id_registry_path,
-            poll_interval_seconds: read_parse("POLL_INTERVAL_SECONDS", 60)?,
-            live_poll_interval_ms: read_parse(
-                "LIVE_POLL_INTERVAL_MS",
-                DEFAULT_LIVE_POLL_INTERVAL_MS,
-            )?,
-            allowed_lateness_seconds: read_parse("ALLOWED_LATENESS_SECONDS", 5)?,
-            reprocess_minutes: read_parse("REPROCESS_MINUTES", 5)?,
+            poll_interval_seconds: file.poll_interval_seconds,
+            live_poll_interval_ms: file.live_poll_interval_ms,
+            allowed_lateness_seconds: file.allowed_lateness_seconds,
+            reprocess_minutes: file.reprocess_minutes,
         };
 
         if config.pulsar_url.trim().is_empty() {
-            bail!("PULSAR_URL cannot be empty");
+            bail!("pulsar_url cannot be empty");
         }
         if config.pulsar_namespace.trim().is_empty() {
-            bail!("PULSAR_NAMESPACE cannot be empty");
+            bail!("pulsar_namespace cannot be empty");
         }
         if !is_topic_segment(&config.source) {
-            bail!("AGGREGATOR_SOURCE must be a non-empty topic segment");
+            bail!("source must be a non-empty topic segment");
         }
         if !is_topic_segment(&config.symbol) {
-            bail!("AGGREGATOR_SYMBOL must be a non-empty topic segment");
+            bail!("symbol must be a non-empty topic segment");
         }
         if config.poll_interval_seconds == 0 {
-            bail!("POLL_INTERVAL_SECONDS must be greater than zero");
+            bail!("poll_interval_seconds must be greater than zero");
         }
         if config.live_poll_interval_ms == 0 {
-            bail!("LIVE_POLL_INTERVAL_MS must be greater than zero");
+            bail!("live_poll_interval_ms must be greater than zero");
         }
         if config.reprocess_minutes == 0 {
-            bail!("REPROCESS_MINUTES must be greater than zero");
+            bail!("reprocess_minutes must be greater than zero");
         }
         if config.questdb_sf_dir.as_os_str().is_empty()
             || config.questdb_sf_dir.to_string_lossy().contains(';')
         {
-            bail!("QUESTDB_SF_DIR must be a non-empty path without semicolons");
+            bail!("questdb_sf_dir must be a non-empty path without semicolons");
         }
         if config.questdb_max_buf_size_bytes < MIN_QUESTDB_MAX_BUF_SIZE_BYTES {
-            bail!("QUESTDB_MAX_BUF_SIZE_BYTES must be at least 33554432 (32 MiB)");
+            bail!("questdb_max_buf_size_bytes must be at least 33554432 (32 MiB)");
         }
         if config.questdb_sf_max_segment_bytes < MIN_QUESTDB_SF_MAX_SEGMENT_BYTES {
-            bail!("QUESTDB_SF_MAX_SEGMENT_BYTES must be at least 33554432 (32 MiB)");
+            bail!("questdb_sf_max_segment_bytes must be at least 33554432 (32 MiB)");
         }
         ensure!(
             u64::try_from(config.questdb_max_buf_size_bytes)?
                 >= config.questdb_sf_max_segment_bytes,
-            "QUESTDB_MAX_BUF_SIZE_BYTES must be greater than or equal to \
-             QUESTDB_SF_MAX_SEGMENT_BYTES"
+            "questdb_max_buf_size_bytes must be greater than or equal to \
+             questdb_sf_max_segment_bytes"
         );
         if config.id_registry_path.as_os_str().is_empty() {
-            bail!("AGGREGATOR_ID_REGISTRY cannot be empty");
+            bail!("id_registry_path cannot be empty");
         }
         if config.bar_store_dir.as_os_str().is_empty() {
-            bail!("AGGREGATOR_BAR_STORE_DIR cannot be empty");
+            bail!("bar_store_dir cannot be empty");
         }
         if config.bar_store_segment_bytes == 0 {
-            bail!("AGGREGATOR_BAR_SEGMENT_BYTES must be greater than zero");
+            bail!("bar_store_segment_bytes must be greater than zero");
         }
         if config.id_registry_path.to_string_lossy().contains(';') {
-            bail!("AGGREGATOR_ID_REGISTRY cannot contain semicolons");
+            bail!("id_registry_path cannot contain semicolons");
         }
 
         let questdb_connect = config.questdb_connect.trim();
         if !(questdb_connect.starts_with("ws::") || questdb_connect.starts_with("wss::"))
             || questdb_connect.contains('\n')
         {
-            bail!("QUESTDB_CONNECT must be a QuestDB ws:: or wss:: connection string");
+            bail!("questdb_connect must be a QuestDB ws:: or wss:: connection string");
         }
         for (name, _) in questdb_connect
             .split(';')
@@ -182,12 +217,68 @@ impl Config {
                     | "sender_pool_max"
                     | "max_buf_size"
             ) {
-                bail!("QUESTDB_CONNECT cannot override aggregator-managed option {option_name}");
+                bail!("questdb_connect cannot override aggregator-managed option {option_name}");
             }
         }
 
         Ok(config)
     }
+}
+
+fn default_pulsar_url() -> String {
+    "pulsar://localhost:6650".to_string()
+}
+
+fn default_pulsar_namespace() -> String {
+    "persistent://public/default".to_string()
+}
+
+fn default_timeframe() -> String {
+    "1m".to_string()
+}
+
+fn default_questdb_connect() -> String {
+    "ws::addr=localhost:9000".to_string()
+}
+
+fn default_questdb_sf_dir() -> String {
+    "./data/questdb-sf".to_string()
+}
+
+fn default_questdb_max_buf_size_bytes() -> usize {
+    DEFAULT_QUESTDB_MAX_BUF_SIZE_BYTES
+}
+
+fn default_questdb_sf_max_segment_bytes() -> u64 {
+    DEFAULT_QUESTDB_SF_MAX_SEGMENT_BYTES
+}
+
+fn default_bar_store_dir() -> String {
+    "./data/bars".to_string()
+}
+
+fn default_bar_store_segment_bytes() -> u64 {
+    DEFAULT_BAR_STORE_SEGMENT_BYTES
+}
+
+fn default_id_registry_path() -> String {
+    "./data/ids.json".to_string()
+}
+
+fn default_poll_interval_seconds() -> u64 {
+    60
+}
+
+fn default_live_poll_interval_ms() -> u64 {
+    DEFAULT_LIVE_POLL_INTERVAL_MS
+}
+
+fn default_allowed_lateness_seconds() -> u64 {
+    5
+}
+
+fn default_reprocess_minutes() -> u64 {
+    5
 }
 
 fn timeframe_duration_ms(timeframe: &str) -> Option<u64> {
@@ -203,8 +294,8 @@ fn timeframe_duration_ms(timeframe: &str) -> Option<u64> {
     }
 }
 
-fn resolve_path(name: &str, default: &str) -> PathBuf {
-    let path = PathBuf::from(read(name, default));
+fn resolve_path(value: &str) -> PathBuf {
+    let path = PathBuf::from(value);
     if path.is_absolute() {
         path
     } else {
@@ -233,30 +324,10 @@ fn is_topic_segment(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-fn read(name: &str, default: &str) -> String {
-    env::var(name)
-        .map(|value| value.trim().to_string())
-        .unwrap_or_else(|_| default.to_string())
-}
-
-fn read_parse<T>(name: &str, default: T) -> Result<T>
-where
-    T: std::str::FromStr,
-    T::Err: std::fmt::Display,
-{
-    match env::var(name) {
-        Ok(value) => value
-            .trim()
-            .parse()
-            .map_err(|error| anyhow!("Invalid {name}: {error}")),
-        Err(_) => Ok(default),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{is_topic_segment, registry_path, timeframe_duration_ms};
-    use std::path::PathBuf;
+    use super::{Config, is_topic_segment, registry_path, timeframe_duration_ms};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn supports_the_timeframes_exposed_by_the_market_server() {
@@ -293,5 +364,65 @@ mod tests {
             registry_path(PathBuf::from("/data/ids.json"), "5m"),
             PathBuf::from("/data/ids-5m.json")
         );
+    }
+
+    #[test]
+    fn parses_yaml_and_applies_defaults() {
+        let config = Config::from_config(
+            serde_yaml_ng::from_str(
+                r#"
+source: binance
+symbol: BTCUSDT
+timeframe: 5m
+"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(config.pulsar_url, "pulsar://localhost:6650");
+        assert_eq!(config.pulsar_namespace, "persistent://public/default");
+        assert_eq!(config.source, "binance");
+        assert_eq!(config.symbol, "BTCUSDT");
+        assert_eq!(config.timeframe, "5m");
+        assert_eq!(config.timeframe_ms, 300_000);
+        assert_eq!(config.poll_interval_seconds, 60);
+        assert_eq!(config.live_poll_interval_ms, 1_000);
+    }
+
+    #[test]
+    fn rejects_missing_owner_values_and_unknown_yaml_fields() {
+        let missing_symbol = r#"
+pulsar_url: pulsar://localhost:6650
+source: binance
+"#;
+        assert!(serde_yaml_ng::from_str::<super::FileConfig>(missing_symbol).is_err());
+
+        let unknown_field = r#"
+pulsar_url: pulsar://localhost:6650
+source: binance
+symbol: BTCUSDT
+unused: true
+"#;
+        assert!(serde_yaml_ng::from_str::<super::FileConfig>(unknown_field).is_err());
+    }
+
+    #[test]
+    fn checked_in_local_and_kubernetes_configs_are_valid() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        Config::from_path(&manifest_dir.join("config.dev.yaml")).unwrap();
+
+        let overlays = manifest_dir.join("../../infra/k8s");
+        let configs = [
+            ("dev", "aggregator-binance-btcusdt-1m.yaml"),
+            ("dev", "aggregator-binance-adausdt-1m.yaml"),
+            ("dev", "aggregator-dydx-btc-usd-1m.yaml"),
+            ("prod", "aggregator-binance-btcusdt-1m.yaml"),
+            ("prod", "aggregator-binance-adausdt-1m.yaml"),
+            ("prod", "aggregator-dydx-btc-usd-1m.yaml"),
+        ];
+        for (overlay, file) in configs {
+            Config::from_path(&overlays.join(overlay).join(file)).unwrap();
+        }
     }
 }

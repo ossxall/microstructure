@@ -4,10 +4,10 @@ Each aggregator instance owns exactly one `(source, symbol, timeframe)` series.
 It reads matching rows from the shared `ticks` table in QuestDB, stores finalized
 bars in a series-specific append-only BarStore, and publishes events to that
 series' Pulsar topic. Source and symbol are required; the code default timeframe
-is `1m`, while the sample `.env.example` configures `5m`. Supported timeframes
+is `1m`, while the sample `config.dev.yaml` configures `5m`. Supported timeframes
 are `1m`, `5m`, `15m`, `30m`, `1h`, `4h`, and `1d`.
 While a timeframe window is open, it also publishes a complete live snapshot
-once per `LIVE_POLL_INTERVAL_MS` when the bar has changed. The default interval
+once per `live_poll_interval_ms` when the bar has changed. The default interval
 is one second.
 
 ## Run
@@ -15,14 +15,14 @@ is one second.
 Start QuestDB and Pulsar, then configure and run the service:
 
 ```sh
-cp bin/aggregator/.env.example bin/aggregator/.env.dev
 cargo run --manifest-path bin/aggregator/Cargo.toml
 ```
 
-The process reads `.env.dev` from this directory; environment variables take
-precedence. The shared `ticks` table must be populated by the merger. Set
-`AGGREGATOR_SOURCE`, `AGGREGATOR_SYMBOL`, and `AGGREGATOR_TIMEFRAME` for each
-worker. Source/symbol values must be valid topic segments (ASCII letters,
+The process reads `bin/aggregator/config.dev.yaml` by default. Set
+`AGGREGATOR_CONFIG_PATH` to use another YAML file; runtime settings are read
+from that file, not from environment variables. The shared `ticks` table must
+be populated by the merger. Set `source`, `symbol`, and `timeframe` in each
+worker's YAML. Source/symbol values must be valid topic segments (ASCII letters,
 digits, `-` or `_`). The `1m` timeframe uses `bar_events` and `aggregator_state`;
 other timeframes use suffixed tables, such as `bar_events_5m` and
 `aggregator_state_5m`. Cursor and pending-event operations are filtered to the
@@ -86,8 +86,8 @@ source/symbol/timeframe-specific BarStore directory.
   `index.json` is atomically checkpointed and any uncheckpointed tail is scanned
   on startup. `/server` opens the same per-series directories read-only and
   refreshes the append tail for history requests; it does not fall back to
-  QuestDB. Configure the same `AGGREGATOR_BAR_STORE_DIR` for both processes and
-  keep it on persistent storage.
+  QuestDB. Set `bar_store_dir` in this config and `AGGREGATOR_BAR_STORE_DIR` in
+  the server to the same path, and keep it on persistent storage.
 - Bar identity in the local store is `(source, symbol, timeframe, timestamp)`.
   If a late tick falls within the rescan window, the aggregator recomputes the
   affected bar, increments its revision, appends the updated record, and emits
@@ -166,7 +166,7 @@ size. External deployments must raise both limits above the largest encoded bar
 event. Set the aggregator log filter to `debug` to record each encoded event's
 byte size.
 
-Because the source table has no receive timestamp, `REPROCESS_MINUTES` is the
+Because the source table has no receive timestamp, `reprocess_minutes` is the
 late-tick correction horizon, not a proof that arbitrarily late arrivals have
 been observed. The horizon is rounded back to timeframe boundaries and scans
 whole bars, so at least the latest closed bar is rescanned. For example, a
@@ -175,31 +175,31 @@ remain in QuestDB; increase this window or rebuild affected bars from the raw
 table if data can arrive later than the configured horizon.
 
 The source/symbol numeric IDs are allocated in a persistent registry shared by
-workers of the same timeframe and derived from `AGGREGATOR_ID_REGISTRY`. Keep the
+workers of the same timeframe and derived from `id_registry_path`. Keep the
 shared data volume persistent; do not run two active instances for the same tuple.
 
 ## Configuration
 
-| Variable | Default | Purpose |
+| YAML key | Default | Purpose |
 | --- | --- | --- |
-| `PULSAR_URL` | `pulsar://localhost:6650` | Pulsar broker |
-| `PULSAR_NAMESPACE` | `persistent://public/default` | Namespace prefix for per-source/symbol/timeframe bar topics |
-| `AGGREGATOR_SOURCE` | required | Source this worker owns, e.g. `binance` |
-| `AGGREGATOR_SYMBOL` | required | Symbol this worker owns, e.g. `BTCUSDT` |
-| `AGGREGATOR_TIMEFRAME` | `1m` | Timeframe this worker owns; the sample `.env.example` sets `5m` |
-| `QUESTDB_CONNECT` | `ws::addr=localhost:9000` | QuestDB QWP connection |
-| `QUESTDB_SF_DIR` | `./data/questdb-sf` | Base for the persistent, per-series QuestDB client store-and-forward directory |
-| `AGGREGATOR_BAR_STORE_DIR` | `./data/bars` | Base for the append-only BarStore at `<timeframe-root>/<source>/<symbol>` |
-| `AGGREGATOR_BAR_SEGMENT_BYTES` | `268435456` | Target maximum segment size; an individual Bar can be up to 64 MiB |
-| `QUESTDB_MAX_BUF_SIZE_BYTES` | `134217728` | Maximum encoded QuestDB client buffer size; must be at least 32 MiB and no smaller than the segment size |
-| `QUESTDB_SF_MAX_SEGMENT_BYTES` | `134217728` | QuestDB store-and-forward segment size; must be at least 32 MiB |
-| `POLL_INTERVAL_SECONDS` | `60` | Aggregator polling cadence |
-| `LIVE_POLL_INTERVAL_MS` | `1000` | Live bar snapshot cadence in milliseconds; must be greater than zero |
-| `ALLOWED_LATENESS_SECONDS` | `5` | Delay after timeframe close before first calculation |
-| `REPROCESS_MINUTES` | `5` | Late-tick horizon in minutes, rounded back to complete timeframe bars (at least one closed bar) |
-| `AGGREGATOR_ID_REGISTRY` | `./data/ids.json` | Base filename for the persistent source/symbol ID registry (shared per timeframe) |
+| `pulsar_url` | `pulsar://localhost:6650` | Pulsar broker |
+| `pulsar_namespace` | `persistent://public/default` | Namespace prefix for per-source/symbol/timeframe bar topics |
+| `source` | required | Source this worker owns, e.g. `binance` |
+| `symbol` | required | Symbol this worker owns, e.g. `BTCUSDT` |
+| `timeframe` | `1m` | Timeframe this worker owns |
+| `questdb_connect` | `ws::addr=localhost:9000` | QuestDB QWP connection |
+| `questdb_sf_dir` | `./data/questdb-sf` | Base for the persistent, per-series QuestDB client store-and-forward directory |
+| `bar_store_dir` | `./data/bars` | Base for the append-only BarStore at `<timeframe-root>/<source>/<symbol>` |
+| `bar_store_segment_bytes` | `268435456` | Target maximum segment size; an individual Bar can be up to 64 MiB |
+| `questdb_max_buf_size_bytes` | `134217728` | Maximum encoded QuestDB client buffer size; must be at least 32 MiB and no smaller than the segment size |
+| `questdb_sf_max_segment_bytes` | `134217728` | QuestDB store-and-forward segment size; must be at least 32 MiB |
+| `poll_interval_seconds` | `60` | Aggregator polling cadence |
+| `live_poll_interval_ms` | `1000` | Live bar snapshot cadence in milliseconds; must be greater than zero |
+| `allowed_lateness_seconds` | `5` | Delay after timeframe close before first calculation |
+| `reprocess_minutes` | `5` | Late-tick horizon in minutes, rounded back to complete timeframe bars (at least one closed bar) |
+| `id_registry_path` | `./data/ids.json` | Base filename for the persistent source/symbol ID registry (shared per timeframe) |
 
-Set the server's `PULSAR_NAMESPACE` to the same value as the aggregator when
+Set the server's `PULSAR_NAMESPACE` to the same value as `pulsar_namespace` when
 overriding the default namespace.
 
 ## Kubernetes
@@ -208,15 +208,17 @@ Build from the repository root with
 `docker build -f bin/aggregator/Dockerfile -t microstructure/aggregator:latest .`.
 The `infra/k8s/dev` overlay includes workers for Binance BTCUSDT and dYdX
 BTC-USD. The production overlay includes the configured Binance symbols and dYdX
-BTC-USD, all at `1m`; copy a worker manifest, change its name and
-`AGGREGATOR_TIMEFRAME`, and add it to `infra/k8s/base/aggregators/kustomization.yaml`
-to add another tuple.
+BTC-USD, all at `1m`; copy a worker manifest and its corresponding YAML config
+for both overlays, register the ConfigMap generators in each overlay, and add
+the manifest to `infra/k8s/base/aggregators/kustomization.yaml`.
 
 Apply an overlay with `kubectl apply -k infra/k8s/dev` or
 `kubectl apply -k infra/k8s/prod`. Each worker mounts the same `aggregator-data`
 PVC but writes only beneath its unique series directory. The PVC requests
 `ReadWriteMany`; the cluster must provide an RWX-capable filesystem with POSIX
 advisory file-lock support. Mount that same volume at `/data` in the history
-server so it can discover all series stores. Production endpoint values in
-`infra/k8s/prod/aggregator.env` are examples and must be replaced for the target
-cluster.
+server so it can discover all series stores. Each overlay generates a
+worker-specific ConfigMap from its `aggregator-*.yaml` file and mounts it at
+`/etc/aggregator/config.yaml`; Kubernetes does not use the local
+`config.dev.yaml`. Production endpoint values in the worker YAML files under
+`infra/k8s/prod/` are examples and must be replaced for the target cluster.

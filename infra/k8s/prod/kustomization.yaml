@@ -12,9 +12,15 @@ configMapGenerator:
   - name: ingestor-dydx-config
     files:
       - config.yaml=ingestor-dydx.yaml
-  - name: aggregator-runtime
-    envs:
-      - aggregator.env
+  - name: aggregator-binance-btcusdt-1m-config
+    files:
+      - config.yaml=aggregator-binance-btcusdt-1m.yaml
+  - name: aggregator-binance-adausdt-1m-config
+    files:
+      - config.yaml=aggregator-binance-adausdt-1m.yaml
+  - name: aggregator-dydx-btc-usd-1m-config
+    files:
+      - config.yaml=aggregator-dydx-btc-usd-1m.yaml
 images:
   - name: microstructure/ingestor
     newName: registry.example.com/microstructure/ingestor

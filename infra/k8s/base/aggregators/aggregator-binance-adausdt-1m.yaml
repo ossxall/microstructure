@@ -28,16 +28,9 @@ spec:
         - name: aggregator
           image: microstructure/aggregator:latest
           imagePullPolicy: IfNotPresent
-          envFrom:
-            - configMapRef:
-                name: aggregator-runtime
           env:
-            - name: AGGREGATOR_SOURCE
-              value: binance
-            - name: AGGREGATOR_SYMBOL
-              value: ADAUSDT
-            - name: AGGREGATOR_TIMEFRAME
-              value: 1m
+            - name: AGGREGATOR_CONFIG_PATH
+              value: /etc/aggregator/config.yaml
           resources:
             requests:
               cpu: 250m
@@ -52,9 +45,15 @@ spec:
               drop:
                 - ALL
           volumeMounts:
+            - name: config
+              mountPath: /etc/aggregator
+              readOnly: true
             - name: data
               mountPath: /data
       volumes:
+        - name: config
+          configMap:
+            name: aggregator-binance-adausdt-1m-config
         - name: data
           persistentVolumeClaim:
             claimName: aggregator-data

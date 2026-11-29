@@ -1,0 +1,19 @@
+pulsar_url: pulsar://localhost:6650
+pulsar_namespace: persistent://public/default
+source: binance
+symbol: BTCUSDT
+timeframe: 5m
+
+questdb_connect: ws::addr=localhost:9000
+questdb_sf_dir: ./data/questdb-sf
+questdb_max_buf_size_bytes: 134217728
+questdb_sf_max_segment_bytes: 134217728
+
+bar_store_dir: ./data/bars
+bar_store_segment_bytes: 268435456
+id_registry_path: ./data/ids.json
+
+poll_interval_seconds: 60
+live_poll_interval_ms: 1000
+allowed_lateness_seconds: 5
+reprocess_minutes: 5

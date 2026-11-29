@@ -3,6 +3,4 @@ kind: Kustomization
 resources:
   - aggregator-binance-btcusdt-1m.yaml
   - aggregator-binance-adausdt-1m.yaml
-  - aggregator-binance-ethusdt-1m.yaml
-  - aggregator-binance-solusdt-1m.yaml
   - aggregator-dydx-btc-usd-1m.yaml

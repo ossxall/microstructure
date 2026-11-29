@@ -30,8 +30,9 @@ como cadenas decimales, renombró `returns` a `price_changes` y agregó
   locales append-only.
 - `src/registry.rs`: asigna IDs numéricos estables a fuentes y símbolos y los
   guarda en un archivo JSON por serie.
-- `src/config.rs`: carga `.env.dev` y variables de entorno, valida opciones y
-  requiere el source/symbol propietario y resuelve duración y rutas por serie.
+- `src/config.rs`: carga `config.dev.yaml` (o la ruta indicada por
+  `AGGREGATOR_CONFIG_PATH`), valida opciones y requiere el source/symbol
+  propietario; también resuelve duración y rutas por serie.
 
 El runtime usa Tokio para coordinar el sondeo final, el sondeo live y el cierre
 ordenado de productores Pulsar. Las operaciones síncronas de QuestDB se ejecutan
@@ -66,7 +67,7 @@ recuperar trabajo de una ejecución anterior. El cursor de QuestDB está identif
 por source/symbol dentro de la tabla de su timeframe; si todavía no existe, se
 inicializa desde el primer tick de esa serie.
 Cada ciclo recorre ventanas cerradas hasta el límite de lateness permitido y
-vuelve a examinar las ventanas dentro de `REPROCESS_MINUTES` (redondeadas a
+vuelve a examinar las ventanas dentro de `reprocess_minutes` (redondeadas a
 ventanas completas, con al menos la última ventana cerrada). Esto permite
 corregir barras afectadas por ticks tardíos.
 
@@ -107,7 +108,7 @@ conservar revisiones; copia barras al store nuevo por serie al volver a
 procesarlas. El servidor combina ambos stores para no perder el historial.
 
 Los topics se enrutan por fuente, símbolo y timeframe:
-`{PULSAR_NAMESPACE}/bars-{source}-{symbol}-{timeframe}`. Cada segmento de
+`{pulsar_namespace}/bars-{source}-{symbol}-{timeframe}`. Cada segmento de
 fuente, símbolo y timeframe solo puede contener caracteres ASCII alfanuméricos,
 guion o guion bajo; el agregador rechaza valores que no cumplan esa regla.
 
@@ -126,7 +127,7 @@ fuente o símbolo no compiten por el cursor ni por el BarStore.
 ### Eventos de barras live
 
 Además del ciclo de ventanas cerradas, el servicio sondea la ventana UTC activa
-de la serie cada `LIVE_POLL_INTERVAL_MS` (1000 ms por defecto). Reutiliza
+de la serie cada `live_poll_interval_ms` (1000 ms por defecto). Reutiliza
 `build_bar_for_timeframe`, por lo que `data`
 contiene el esquema completo v4, incluidas todas las secciones y `raw_ticks`;
 no se emite una estructura parcial. Solo se publica una nueva instantánea si su
@@ -391,7 +392,7 @@ Bar
   parsea como 5); se conserva el texto original y se usa para desempatar IDs con
   igual valor numérico.
 - `source_id` y `symbol_id` proceden de un registro persistente compartido por
-  timeframe, en una ruta derivada de `AGGREGATOR_ID_REGISTRY`; se
+timeframe, en una ruta derivada de `id_registry_path`; se
   asigna el primer ID positivo disponible. Hay que conservar el registro para
   mantener estables los mapeos. `aggregation_level=1` significa agregación
   directa desde ticks; `price_scale` y `quantity_scale` son exponentes decimales

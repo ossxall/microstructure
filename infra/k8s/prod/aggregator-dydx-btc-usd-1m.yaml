@@ -1,0 +1,14 @@
+pulsar_url: pulsar+ssl://pulsar.example.net:6651
+pulsar_namespace: persistent://public/default
+source: dydx
+symbol: BTC-USD
+timeframe: 1m
+questdb_connect: wss::addr=questdb.example.net:9000
+questdb_sf_dir: /data/questdb-sf
+bar_store_dir: /data/bars
+id_registry_path: /data/ids.json
+bar_store_segment_bytes: 268435456
+poll_interval_seconds: 60
+live_poll_interval_ms: 1000
+allowed_lateness_seconds: 5
+reprocess_minutes: 5
