@@ -6,7 +6,7 @@
 # Stop with:  docker compose -f infra/local/infra.yaml down
 services:
   redis:
-    image: redis:7.4.12-alpine
+    image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes"]
     ports:
@@ -15,7 +15,7 @@ services:
       - redis-data:/data
 
   questdb:
-    image: questdb/questdb:10.2.0
+    image: questdb/questdb:10.2.0@sha256:bbf5b3cb0dfb08ad667a008dbcc48794bf942d18d1ad832cb6ecb7ff87314694
     restart: unless-stopped
     environment:
       QDB_CAIRO_COMMIT_MODE: adaptive
@@ -29,7 +29,7 @@ services:
       - questdb-data:/var/lib/questdb
 
   oxia:
-    image: oxia/oxia:0.18.0
+    image: oxia/oxia:0.18.0@sha256:65f9898d531c3ca48a3277247650200c8065435fd542ea9a81e51c37b90fff60
     command: ["oxia", "standalone"]
     restart: unless-stopped
     volumes:
@@ -37,7 +37,7 @@ services:
 
   initialize-pulsar-metadata:
     user: "0:0"  
-    image: apachepulsar/pulsar:5.0.1
+    image: apachepulsar/pulsar:5.0.1@sha256:4507075d8c11b34629f3a0b41f48e3c659951e601538562ee0c088cd2c737ec0
     depends_on:
       oxia:
         condition: service_started
@@ -64,7 +64,7 @@ services:
 
   bookie:
     user: "0:0"  
-    image: apachepulsar/pulsar:5.0.1
+    image: apachepulsar/pulsar:5.0.1@sha256:4507075d8c11b34629f3a0b41f48e3c659951e601538562ee0c088cd2c737ec0
     hostname: bookie
     depends_on:
       initialize-pulsar-metadata:
@@ -83,7 +83,7 @@ services:
       - bin/apply-config-from-env.py conf/bookkeeper.conf && exec bin/pulsar bookie
 
   broker:
-    image: apachepulsar/pulsar:5.0.1
+    image: apachepulsar/pulsar:5.0.1@sha256:4507075d8c11b34629f3a0b41f48e3c659951e601538562ee0c088cd2c737ec0
     hostname: broker
     depends_on:
       initialize-pulsar-metadata:
@@ -110,7 +110,7 @@ services:
       - bin/apply-config-from-env.py conf/broker.conf && exec bin/pulsar broker
 
   initialize-pulsar-namespace:
-    image: apachepulsar/pulsar:5.0.1
+    image: apachepulsar/pulsar:5.0.1@sha256:4507075d8c11b34629f3a0b41f48e3c659951e601538562ee0c088cd2c737ec0
     depends_on:
       broker:
         condition: service_started

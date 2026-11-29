@@ -26,10 +26,8 @@ configMapGenerator:
 images:
   - name: microstructure/server
     newName: registry.example.com/microstructure/server
-    newTag: "0.1.0"
   - name: microstructure/merger
     newName: registry.example.com/microstructure/merger
-    newTag: "0.1.0"
   - name: microstructure/ingestor
     newName: registry.example.com/microstructure/ingestor
   - name: microstructure/aggregator

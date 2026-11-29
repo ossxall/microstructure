@@ -27,7 +27,7 @@ spec:
     spec:
       containers:
         - name: redis
-          image: redis:7.4.12-alpine
+          image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
           command: ["redis-server", "--appendonly", "yes"]
           ports:
             - name: redis
@@ -81,7 +81,7 @@ spec:
     spec:
       containers:
         - name: questdb
-          image: questdb/questdb:10.2.0
+          image: questdb/questdb:10.2.0@sha256:bbf5b3cb0dfb08ad667a008dbcc48794bf942d18d1ad832cb6ecb7ff87314694
           env:
             - name: QDB_CAIRO_COMMIT_MODE
               value: adaptive
@@ -151,7 +151,7 @@ spec:
     spec:
       containers:
         - name: oxia
-          image: oxia/oxia:0.18.0
+          image: oxia/oxia:0.18.0@sha256:65f9898d531c3ca48a3277247650200c8065435fd542ea9a81e51c37b90fff60
           command:
             - oxia
             - standalone
@@ -204,7 +204,7 @@ spec:
       restartPolicy: OnFailure
       containers:
         - name: initialize-pulsar-metadata
-          image: apachepulsar/pulsar:5.0.1
+          image: apachepulsar/pulsar:5.0.1@sha256:4507075d8c11b34629f3a0b41f48e3c659951e601538562ee0c088cd2c737ec0
           env:
             - name: PULSAR_MEM
               value: "-Xms128m -Xmx256m -XX:MaxDirectMemorySize=256m"
@@ -245,7 +245,7 @@ spec:
       restartPolicy: OnFailure
       containers:
         - name: initialize-pulsar-namespace
-          image: apachepulsar/pulsar:5.0.1
+          image: apachepulsar/pulsar:5.0.1@sha256:4507075d8c11b34629f3a0b41f48e3c659951e601538562ee0c088cd2c737ec0
           env:
             - name: PULSAR_MEM
               value: "-Xms128m -Xmx256m -XX:MaxDirectMemorySize=256m"
@@ -318,7 +318,7 @@ spec:
     spec:
       initContainers:
         - name: wait-for-pulsar-metadata
-          image: apachepulsar/pulsar:5.0.1
+          image: apachepulsar/pulsar:5.0.1@sha256:4507075d8c11b34629f3a0b41f48e3c659951e601538562ee0c088cd2c737ec0
           command:
             - bash
             - -lc
@@ -329,7 +329,7 @@ spec:
               readOnly: true
       containers:
         - name: bookie
-          image: apachepulsar/pulsar:5.0.1
+          image: apachepulsar/pulsar:5.0.1@sha256:4507075d8c11b34629f3a0b41f48e3c659951e601538562ee0c088cd2c737ec0
           env:
             - name: clusterName
               value: cluster-a
@@ -392,7 +392,7 @@ spec:
     spec:
       initContainers:
         - name: wait-for-bookie
-          image: apachepulsar/pulsar:5.0.1
+          image: apachepulsar/pulsar:5.0.1@sha256:4507075d8c11b34629f3a0b41f48e3c659951e601538562ee0c088cd2c737ec0
           command:
             - bash
             - -lc
@@ -407,7 +407,7 @@ spec:
               readOnly: true
       containers:
         - name: pulsar
-          image: apachepulsar/pulsar:5.0.1
+          image: apachepulsar/pulsar:5.0.1@sha256:4507075d8c11b34629f3a0b41f48e3c659951e601538562ee0c088cd2c737ec0
           env:
             - name: metadataStoreUrl
               value: oxia://oxia:6648/default
