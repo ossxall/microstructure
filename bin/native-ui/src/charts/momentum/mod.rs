@@ -1,4 +1,3 @@
-mod audio;
 mod indicators;
 mod render;
 
@@ -6,8 +5,6 @@ use crate::{
     charts::MomentumIndicatorData,
     market::{BarFields, ChartDataRequest, ChartSnapshot},
 };
-
-pub(crate) use audio::MomentumAudioController;
 
 const WARMUP_BARS: usize = 30;
 

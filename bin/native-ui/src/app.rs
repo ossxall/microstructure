@@ -14,8 +14,7 @@ use tokio::sync::watch;
 use crate::{
     app_log::{AppLogger, LogLevel, format_elapsed},
     charts::{
-        self, Chart, ChartKind, IndicatorSnapshot, IndicatorWorkerConfig,
-        momentum::MomentumAudioController, spawn_indicator_worker,
+        self, Chart, ChartKind, IndicatorSnapshot, IndicatorWorkerConfig, spawn_indicator_worker,
     },
     market::{
         CalculationWorkerConfig, ChartDataRequest, ChartSnapshot, DEFAULT_HISTORY_LIMIT, FeedKey,
@@ -82,7 +81,6 @@ pub struct ChartApp {
     network: NetworkRuntime,
     egui_ctx: egui::Context,
     logger: AppLogger,
-    momentum_audio: MomentumAudioController,
     institutional_audio: charts::institutional::InstitutionalAudioController,
     institutional_audio_feed_id: Option<u64>,
     bar_close_audio: crate::bar_close_audio::BarCloseAudioController,
@@ -139,7 +137,6 @@ impl ChartApp {
             network,
             egui_ctx: cc.egui_ctx.clone(),
             logger,
-            momentum_audio: MomentumAudioController::default(),
             institutional_audio: charts::institutional::InstitutionalAudioController::default(),
             institutional_audio_feed_id: None,
             bar_close_audio: crate::bar_close_audio::BarCloseAudioController::default(),
@@ -516,7 +513,6 @@ impl ChartApp {
 
         let active_tab_closed = self.active_tab == index;
         let tab = self.tabs.remove(index);
-        self.momentum_audio.remove_feed(tab.feed_id);
         self.institutional_audio.remove_feed(tab.feed_id);
         self.bar_close_audio.remove_feed(tab.feed_id);
         self.logger.info(
@@ -647,7 +643,6 @@ impl ChartApp {
         if !remove_chart_from_layout(&mut tab.charts, chart_id) {
             return;
         }
-        self.momentum_audio.remove_chart(feed_id, chart_id);
         self.institutional_audio.remove_chart(feed_id, chart_id);
         tab.active_chart_page = tab
             .active_chart_page
@@ -1225,7 +1220,6 @@ impl eframe::App for ChartApp {
                     &snapshot,
                     &indicators,
                     &self.logger,
-                    &mut self.momentum_audio,
                     &mut self.institutional_audio,
                     self.chart_layout_revision,
                     chart_area,

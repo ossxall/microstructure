@@ -5,17 +5,13 @@ use egui_plot::{
 };
 
 use crate::{
-    app_log::AppLogger,
     charts::shared::{self, show_waiting},
     charts::{ChartIndicatorData, ChartKind, IndicatorSnapshot},
     market::ChartSnapshot,
     theme::{GRID, LIME, TEXT},
 };
 
-use super::{
-    MomentumAudioController, WARMUP_BARS,
-    audio::{MomentumAudioStatus, MomentumLine},
-};
+use super::WARMUP_BARS;
 
 const BEARISH: Color32 = Color32::from_rgb(255, 0, 0);
 const DOUBTFUL: Color32 = Color32::from_rgb(255, 165, 0);
@@ -25,57 +21,14 @@ pub fn show(
     ui: &mut egui::Ui,
     chart_id: u64,
     feed_id: u64,
-    feed: &str,
     timeframe: &str,
     snapshot: &ChartSnapshot,
     indicator_snapshot: &IndicatorSnapshot,
-    audio: &mut MomentumAudioController,
-    logger: &AppLogger,
 ) {
-    let mut selected_line = audio.selected_line(feed_id, chart_id);
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Sonido").color(TEXT).small());
-        if ui
-            .selectable_label(selected_line == Some(MomentumLine::Bullish), "♫ Alcista")
-            .clicked()
-        {
-            selected_line = audio.toggle_line(feed_id, chart_id, MomentumLine::Bullish);
-            log_audio_selection(logger, feed, selected_line);
-        }
-        if ui
-            .selectable_label(selected_line == Some(MomentumLine::Bearish), "♫ Bajista")
-            .clicked()
-        {
-            selected_line = audio.toggle_line(feed_id, chart_id, MomentumLine::Bearish);
-            log_audio_selection(logger, feed, selected_line);
-        }
-    });
-
     let momentum_data = match indicator_snapshot.charts.get(&ChartKind::Momentum) {
         Some(ChartIndicatorData::Momentum(indicators)) => Some(indicators),
         _ => None,
     };
-    let latest_value = momentum_data
-        .filter(|indicators| indicators.error.is_none())
-        .and_then(|indicators| indicators.points.last())
-        .and_then(|point| match selected_line {
-            Some(MomentumLine::Bullish) => point.bullish,
-            Some(MomentumLine::Bearish) => point.bearish,
-            None => None,
-        });
-    audio.update(feed_id, chart_id, latest_value, feed, logger);
-    let (audio_status, audio_status_color) = match audio.status(feed_id, chart_id, latest_value) {
-        MomentumAudioStatus::Disabled => ("Sonido apagado", TEXT),
-        MomentumAudioStatus::WaitingForValue => ("Esperando valor Momentum", DOUBTFUL),
-        MomentumAudioStatus::WaitingForOutput => ("Iniciando audio…", DOUBTFUL),
-        MomentumAudioStatus::Playing => ("Loop activo", LIME),
-        MomentumAudioStatus::OutputUnavailable => ("Audio no disponible · revisar Logs", DOUBTFUL),
-    };
-    ui.label(
-        egui::RichText::new(audio_status)
-            .color(audio_status_color)
-            .small(),
-    );
 
     let bars = &snapshot.full_bars;
     if bars.is_empty() {
@@ -208,15 +161,6 @@ pub fn show(
                 );
             }
         });
-}
-
-fn log_audio_selection(logger: &AppLogger, feed: &str, selected_line: Option<MomentumLine>) {
-    let message = match selected_line {
-        Some(MomentumLine::Bullish) => "Sonido de Momentum activado para la línea alcista",
-        Some(MomentumLine::Bearish) => "Sonido de Momentum activado para la línea bajista",
-        None => "Sonido de Momentum desactivado",
-    };
-    logger.info(Some(feed.to_string()), message);
 }
 
 fn reverse_axis_zoom_drag(
