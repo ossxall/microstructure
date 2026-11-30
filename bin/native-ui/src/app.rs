@@ -746,33 +746,44 @@ impl ChartApp {
                         );
                     });
 
-                    if let Some(stop_price) =
-                        calculate_stop_loss_price(*current_price, *stop_loss_percent)
+                    if let Some((long_stop_price, short_stop_price)) =
+                        calculate_stop_loss_prices(*current_price, *stop_loss_percent)
                     {
-                        let formatted_price = format_market_price(stop_price);
                         ui.separator();
-                        ui.label(RichText::new("Precio Stop Loss (long)").color(MUTED));
-                        ui.label(
-                            RichText::new(&formatted_price)
-                                .size(24.0)
-                                .monospace()
-                                .strong()
-                                .color(Color32::RED),
-                        );
-                        ui.label(
-                            RichText::new("Calculado por debajo del precio actual.")
-                                .small()
-                                .color(MUTED),
-                        );
-                        if ui.button("Copiar resultado").clicked() {
-                            copied_price = Some(formatted_price.clone());
-                        }
-                        if previous_copied_price.as_deref() == Some(formatted_price.as_str()) {
+                        for (direction, stop_price) in
+                            [("long", long_stop_price), ("short", short_stop_price)]
+                        {
+                            let formatted_price = format_market_price(stop_price);
                             ui.label(
-                                RichText::new("Precio copiado al portapapeles")
-                                    .small()
-                                    .color(LIME),
+                                RichText::new(format!("Precio Stop Loss ({direction})"))
+                                    .color(MUTED),
                             );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&formatted_price)
+                                        .size(24.0)
+                                        .monospace()
+                                        .strong()
+                                        .color(Color32::RED),
+                                );
+                                if ui.button(format!("Copiar {direction}")).clicked() {
+                                    copied_price = Some(formatted_price.clone());
+                                }
+                            });
+                            let description = if direction == "long" {
+                                "Calculado por debajo del precio actual."
+                            } else {
+                                "Calculado por encima del precio actual."
+                            };
+                            ui.label(RichText::new(description).small().color(MUTED));
+                            if previous_copied_price.as_deref() == Some(formatted_price.as_str()) {
+                                ui.label(
+                                    RichText::new("Precio copiado al portapapeles")
+                                        .small()
+                                        .color(LIME),
+                                );
+                            }
+                            ui.add_space(6.0);
                         }
                     }
                 } else {
@@ -1156,12 +1167,17 @@ fn format_countdown(seconds: u64) -> String {
     }
 }
 
-fn calculate_stop_loss_price(current_price: f64, percentage: u32) -> Option<f64> {
+fn calculate_stop_loss_prices(current_price: f64, percentage: u32) -> Option<(f64, f64)> {
     if !current_price.is_finite() || current_price <= 0.0 || percentage > 100 {
         return None;
     }
 
-    Some(current_price * (1.0 - f64::from(percentage) / 100.0))
+    let distance = f64::from(percentage) / 100.0;
+    let long_stop_price = current_price * (1.0 - distance);
+    let short_stop_price = current_price * (1.0 + distance);
+    short_stop_price
+        .is_finite()
+        .then_some((long_stop_price, short_stop_price))
 }
 
 fn format_market_price(price: f64) -> String {
@@ -1234,7 +1250,7 @@ mod tests {
 
     use super::{
         ChartLayout, MAX_CHART_PAGES, MAX_CHARTS, add_chart_to_layout, bar_close_countdown_seconds,
-        calculate_stop_loss_price, chart_page_count, chart_page_range, chart_window_geometry,
+        calculate_stop_loss_prices, chart_page_count, chart_page_range, chart_window_geometry,
         format_countdown, format_market_price, remove_chart_from_layout, source_label,
         symbols_for_source,
     };
@@ -1363,17 +1379,18 @@ mod tests {
     }
 
     #[test]
-    fn stop_loss_price_uses_a_percentage_below_the_live_price() {
-        assert_eq!(calculate_stop_loss_price(100.0, 5), Some(95.0));
-        assert_eq!(calculate_stop_loss_price(100.0, 0), Some(100.0));
-        assert_eq!(calculate_stop_loss_price(100.0, 100), Some(0.0));
+    fn stop_loss_prices_calculate_long_below_and_short_above_the_live_price() {
+        assert_eq!(calculate_stop_loss_prices(100.0, 5), Some((95.0, 105.0)));
+        assert_eq!(calculate_stop_loss_prices(100.0, 0), Some((100.0, 100.0)));
+        assert_eq!(calculate_stop_loss_prices(100.0, 100), Some((0.0, 200.0)));
     }
 
     #[test]
-    fn stop_loss_price_rejects_invalid_prices_and_percentages() {
-        assert_eq!(calculate_stop_loss_price(0.0, 5), None);
-        assert_eq!(calculate_stop_loss_price(f64::NAN, 5), None);
-        assert_eq!(calculate_stop_loss_price(100.0, 101), None);
+    fn stop_loss_prices_reject_invalid_prices_and_percentages() {
+        assert_eq!(calculate_stop_loss_prices(0.0, 5), None);
+        assert_eq!(calculate_stop_loss_prices(f64::NAN, 5), None);
+        assert_eq!(calculate_stop_loss_prices(100.0, 101), None);
+        assert_eq!(calculate_stop_loss_prices(f64::MAX, 100), None);
     }
 
     #[test]
