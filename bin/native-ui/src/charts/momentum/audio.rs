@@ -7,9 +7,8 @@ use rodio::{
 
 use crate::app_log::AppLogger;
 
-const BASE_FREQUENCY_HZ: f32 = 440.0;
-const MIN_PLAYBACK_SPEED: f32 = 0.5;
-const MAX_PLAYBACK_SPEED: f32 = 2.0;
+const BASE_FREQUENCY_HZ: f32 = 587.33;
+const MAX_NOTE_SEMITONES: f32 = 12.0;
 const MAX_MOMENTUM: f64 = 3.0;
 const VOLUME: f32 = 0.35;
 
@@ -199,15 +198,13 @@ impl MomentumAudioController {
 
 fn playback_speed(value: f64) -> f32 {
     let normalized = (value.clamp(0.0, MAX_MOMENTUM) / MAX_MOMENTUM) as f32;
-    MIN_PLAYBACK_SPEED + normalized * (MAX_PLAYBACK_SPEED - MIN_PLAYBACK_SPEED)
+    let semitones = (normalized * MAX_NOTE_SEMITONES).round();
+    2.0_f32.powf(semitones / 12.0)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        MAX_PLAYBACK_SPEED, MIN_PLAYBACK_SPEED, MomentumAudioController, MomentumAudioStatus,
-        MomentumLine, playback_speed,
-    };
+    use super::{MomentumAudioController, MomentumAudioStatus, MomentumLine, playback_speed};
 
     #[test]
     fn line_selection_starts_disabled_and_only_selects_one_line() {
@@ -233,10 +230,17 @@ mod tests {
 
     #[test]
     fn momentum_value_maps_to_a_bounded_pitch() {
-        assert_eq!(playback_speed(0.0), MIN_PLAYBACK_SPEED);
-        assert_eq!(playback_speed(3.0), MAX_PLAYBACK_SPEED);
-        assert_eq!(playback_speed(30.0), MAX_PLAYBACK_SPEED);
-        assert!(playback_speed(1.5) > MIN_PLAYBACK_SPEED);
-        assert!(playback_speed(1.5) < MAX_PLAYBACK_SPEED);
+        assert_eq!(playback_speed(0.0), 1.0);
+        assert_eq!(playback_speed(3.0), 2.0);
+        assert_eq!(playback_speed(30.0), 2.0);
+        assert!(playback_speed(1.5) > 1.0);
+        assert!(playback_speed(1.5) < 2.0);
+    }
+
+    #[test]
+    fn nearby_momentum_values_snap_to_distinct_musical_notes() {
+        assert_eq!(playback_speed(0.0), playback_speed(0.1));
+        assert!(playback_speed(0.0) < playback_speed(0.2));
+        assert!(playback_speed(0.2) < playback_speed(0.5));
     }
 }
