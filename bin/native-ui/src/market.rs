@@ -227,7 +227,6 @@ pub fn spawn_calculation_worker(config: CalculationWorkerConfig) -> thread::Join
                 // Reconciliation uses timestamp, finality, and revision.
                 for input in batch {
                     let closed_bar_timestamp = newly_finalized_live_bar(&input, &bars);
-                    let started_bar_timestamp = newly_started_live_bar(&input, &bars);
                     let input_dirty = apply_input(
                         input,
                         &mut bars,
@@ -239,10 +238,6 @@ pub fn spawn_calculation_worker(config: CalculationWorkerConfig) -> thread::Join
                     );
                     if input_dirty && let Some(timestamp) = closed_bar_timestamp {
                         let _ = bar_close_tx.send(timestamp);
-                        egui_ctx.request_repaint();
-                    }
-                    if input_dirty && started_bar_timestamp.is_some() {
-                        egui_ctx.request_repaint();
                     }
                     dirty |= input_dirty;
                 }
@@ -295,21 +290,6 @@ fn newly_finalized_live_bar(
     };
     let (timestamp, is_final, _) = live_event_index(payload)?;
     if is_final && bars.get(&timestamp).is_none_or(|bar| !bar.is_final) {
-        Some(timestamp)
-    } else {
-        None
-    }
-}
-
-fn newly_started_live_bar(
-    input: &CalculationInput,
-    bars: &BTreeMap<u64, StoredBar>,
-) -> Option<u64> {
-    let CalculationInput::Live(payload) = input else {
-        return None;
-    };
-    let (timestamp, is_final, _) = live_event_index(payload)?;
-    if !is_final && bars.get(&timestamp).is_none_or(|bar| bar.is_final) {
         Some(timestamp)
     } else {
         None
@@ -758,8 +738,8 @@ fn value_as_f64(value: &Value) -> Option<f64> {
 mod tests {
     use super::{
         AppLogger, BarFields, Bytes, CalculationInput, ChartDataRequest, FeedKey, FeedStatus,
-        apply_input, coalesce_live_snapshots, newly_finalized_live_bar, newly_started_live_bar,
-        parse_bar, snapshot_bar, upsert_bar,
+        apply_input, coalesce_live_snapshots, newly_finalized_live_bar, parse_bar, snapshot_bar,
+        upsert_bar,
     };
     use eframe::egui;
     use serde_json::json;
@@ -864,20 +844,6 @@ mod tests {
             newly_finalized_live_bar(&CalculationInput::History(Ok(Bytes::new())), &bars,),
             None
         );
-    }
-
-    #[test]
-    fn live_bar_start_is_detected_once_to_schedule_its_close_sound() {
-        let live = json!({
-            "is_final": false,
-            "data": full_bar("60000", "1", "3")
-        });
-        let input = CalculationInput::Live(live.to_string());
-        let mut bars = BTreeMap::new();
-
-        assert_eq!(newly_started_live_bar(&input, &bars), Some(60_000));
-        bars.insert(60_000, parse_bar(live, false, true, true).unwrap());
-        assert_eq!(newly_started_live_bar(&input, &bars), None);
     }
 
     #[test]
