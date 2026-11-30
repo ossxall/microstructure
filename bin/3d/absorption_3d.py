@@ -312,7 +312,7 @@ def create_figure(candles, args, status):
             scene=dict(
                 xaxis_title="Precio",
                 yaxis_title="Hora (UTC)",
-                zaxis_title="Volumen absorbido estimado",
+                zaxis_title="Intensidad firmada de absorción",
             )
         )
         return fig
