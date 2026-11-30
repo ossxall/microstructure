@@ -388,6 +388,12 @@ impl ChartApp {
 
     fn activate_tab(&mut self, index: usize) {
         if index < self.tabs.len() {
+            if self.active_tab != index {
+                let tab = &mut self.tabs[index];
+                while tab.bar_close_rx.try_recv().is_ok() {}
+                tab.pending_bar_close_timestamps_ms.clear();
+                tab.countdown_zero_timestamp_ms = None;
+            }
             self.active_tab = index;
             self.active_feed_id
                 .store(self.tabs[index].feed_id, Ordering::Relaxed);
@@ -399,9 +405,15 @@ impl ChartApp {
         let mut next_close_delay_ms = None;
         let mut closed_bars = Vec::new();
         let mut feeds_to_prepare = Vec::new();
+        let active_tab = self.active_tab;
 
-        for tab in &mut self.tabs {
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
             tab.countdown_zero_timestamp_ms = None;
+            if index != active_tab {
+                while tab.bar_close_rx.try_recv().is_ok() {}
+                tab.pending_bar_close_timestamps_ms.clear();
+                continue;
+            }
             while let Ok(timestamp_ms) = tab.bar_close_rx.try_recv() {
                 tab.pending_bar_close_timestamps_ms.insert(timestamp_ms);
             }
@@ -467,6 +479,7 @@ impl ChartApp {
             return;
         }
 
+        let active_tab_closed = self.active_tab == index;
         let tab = self.tabs.remove(index);
         self.momentum_audio.remove_feed(tab.feed_id);
         self.bar_close_audio.remove_feed(tab.feed_id);
@@ -490,6 +503,12 @@ impl ChartApp {
             }
             self.active_feed_id
                 .store(self.tabs[self.active_tab].feed_id, Ordering::Relaxed);
+            if active_tab_closed {
+                let active_tab = &mut self.tabs[self.active_tab];
+                while active_tab.bar_close_rx.try_recv().is_ok() {}
+                active_tab.pending_bar_close_timestamps_ms.clear();
+                active_tab.countdown_zero_timestamp_ms = None;
+            }
         }
     }
 
@@ -1111,14 +1130,13 @@ impl ChartApp {
 
 impl eframe::App for ChartApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.update_bar_close_sounds(ui.ctx());
-
         let mut action = self.chart_page_keyboard_action(ui.ctx());
         let mut chart_area = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BACKGROUND).inner_margin(14.0))
             .show(ui, |ui| {
                 self.show_tabs(ui);
+                self.update_bar_close_sounds(ui.ctx());
                 ui.separator();
                 ui.add_space(8.0);
 
