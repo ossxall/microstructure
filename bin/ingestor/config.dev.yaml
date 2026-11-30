@@ -1,7 +1,7 @@
 # Local development config. For cargo run, APP_ENV defaults to dev.
 environment: development
-source: hyperliquid
+source: binance
 symbols:
-  - BTC
+  - BTCUSDT
 pulsar_url: pulsar://localhost:6650
 health_addr: "127.0.0.1:8081"

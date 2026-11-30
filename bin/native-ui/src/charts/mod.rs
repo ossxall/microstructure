@@ -233,9 +233,9 @@ impl ChartKind {
             Self::Adx => adx::show(
                 ui, chart_id, feed_id, feed, timeframe, snapshot, indicators, logger,
             ),
-            Self::BidAskFlow => {
-                bid_ask_flow::show(ui, chart_id, feed_id, timeframe, snapshot, indicators)
-            }
+            Self::BidAskFlow => bid_ask_flow::show(
+                ui, chart_id, feed_id, feed, timeframe, snapshot, indicators, logger,
+            ),
             Self::Footprint => footprint::show(
                 ui,
                 chart_id,

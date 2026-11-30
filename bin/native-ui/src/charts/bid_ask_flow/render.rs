@@ -5,6 +5,7 @@ use egui_plot::{
 };
 
 use crate::{
+    app_log::AppLogger,
     charts::shared::{self, show_waiting},
     charts::{
         BidAskFlowCandle, BidAskFlowPattern, BidAskFlowPatternKind, ChartIndicatorData, ChartKind,
@@ -22,9 +23,11 @@ pub fn show(
     ui: &mut egui::Ui,
     chart_id: u64,
     feed_id: u64,
+    feed: &str,
     timeframe: &str,
     snapshot: &ChartSnapshot,
     indicator_snapshot: &IndicatorSnapshot,
+    logger: &AppLogger,
 ) {
     let bars = &snapshot.full_bars;
     if bars.is_empty() {
@@ -37,12 +40,41 @@ pub fn show(
         show_waiting(ui);
         return;
     };
+    let settings_id = ui.make_persistent_id(egui::IdSalt::new((
+        "bid-ask-flow-settings",
+        feed_id,
+        chart_id,
+    )));
+    let mut show_heikin_ashi = ui
+        .ctx()
+        .data(|data| data.get_temp::<bool>(settings_id))
+        .unwrap_or(false);
+    let mut heikin_ashi_candles = None;
 
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("ASK").color(LIME).small());
         ui.label(egui::RichText::new("BID").color(RED).small());
         ui.separator();
-        if let Some(candle) = data.candles.last() {
+        let toggle = ui
+            .selectable_label(show_heikin_ashi, "Heikin Ashi")
+            .on_hover_text("Mostrar el flujo acumulado como velas Heikin Ashi");
+        if toggle.clicked() {
+            show_heikin_ashi = !show_heikin_ashi;
+            logger.info(
+                Some(feed.to_owned()),
+                format!(
+                    "Flujo Bid/Ask #{chart_id}: vista Heikin Ashi {}",
+                    if show_heikin_ashi {
+                        "activada"
+                    } else {
+                        "desactivada"
+                    }
+                ),
+            );
+        }
+        heikin_ashi_candles = show_heikin_ashi.then(|| heikin_ashi(&data.candles));
+        let displayed_candles = heikin_ashi_candles.as_deref().unwrap_or(&data.candles);
+        if let Some(candle) = displayed_candles.last() {
             let color = candle_color(candle);
             for (label, value, value_color) in [
                 ("O", candle.open, color),
@@ -65,6 +97,10 @@ pub fn show(
             ui.label(egui::RichText::new("Sin ticks válidos").color(GRID).small());
         }
     });
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(settings_id, show_heikin_ashi));
+
+    let displayed_candles = heikin_ashi_candles.as_deref().unwrap_or(&data.candles);
 
     let first_visible_bar = bars.len().saturating_sub(INITIAL_VISIBLE_BARS);
     let (x_min, x_max) = shared::x_bounds(
@@ -114,17 +150,70 @@ pub fn show(
             );
 
             let x_bounds = plot_ui.plot_bounds().range_x();
-            let visible = shared::visible_range(&data.candles, &x_bounds, |candle| candle.time);
-            for (index, candle) in data.candles[visible].iter().enumerate() {
+            let visible = shared::visible_range(displayed_candles, &x_bounds, |candle| candle.time);
+            for (index, candle) in displayed_candles[visible].iter().enumerate() {
                 draw_candle(plot_ui, chart_id, index, candle, half_bar_width);
             }
 
             let visible_patterns =
                 shared::visible_range(&data.patterns, &x_bounds, |pattern| pattern.time);
             for pattern in &data.patterns[visible_patterns] {
-                draw_pattern(plot_ui, chart_id, pattern);
+                let y = if show_heikin_ashi {
+                    pattern_display_y(pattern, &data.candles, displayed_candles)
+                } else {
+                    pattern.y
+                };
+                draw_pattern(plot_ui, chart_id, pattern, y);
             }
         });
+}
+
+fn heikin_ashi(candles: &[BidAskFlowCandle]) -> Vec<BidAskFlowCandle> {
+    let mut previous_open = 0.0;
+    let mut previous_close = 0.0;
+
+    candles
+        .iter()
+        .enumerate()
+        .map(|(index, candle)| {
+            let close = (candle.open + candle.high + candle.low + candle.close) / 4.0;
+            let open = if index == 0 {
+                (candle.open + candle.close) / 2.0
+            } else {
+                (previous_open + previous_close) / 2.0
+            };
+            let transformed = BidAskFlowCandle {
+                time: candle.time,
+                open,
+                high: candle.high.max(open).max(close),
+                low: candle.low.min(open).min(close),
+                close,
+                ask_qty: candle.ask_qty,
+                bid_qty: candle.bid_qty,
+            };
+            previous_open = open;
+            previous_close = close;
+            transformed
+        })
+        .collect()
+}
+
+fn pattern_display_y(
+    pattern: &BidAskFlowPattern,
+    source: &[BidAskFlowCandle],
+    displayed: &[BidAskFlowCandle],
+) -> f64 {
+    let index = source.partition_point(|candle| candle.time < pattern.time);
+    let (Some(source), Some(displayed)) = (source.get(index), displayed.get(index)) else {
+        return pattern.y;
+    };
+    if pattern.y <= source.low {
+        displayed.low - (source.low - pattern.y)
+    } else if pattern.y >= source.high {
+        displayed.high + (pattern.y - source.high)
+    } else {
+        pattern.y
+    }
 }
 
 fn reverse_axis_zoom_drag(
@@ -196,7 +285,12 @@ fn inverted_axis_zoom_factor(delta: f32) -> f32 {
     1.0 + (-0.02 * delta).clamp(-1.0, 1.0)
 }
 
-fn draw_pattern(plot_ui: &mut egui_plot::PlotUi<'_>, chart_id: u64, pattern: &BidAskFlowPattern) {
+fn draw_pattern(
+    plot_ui: &mut egui_plot::PlotUi<'_>,
+    chart_id: u64,
+    pattern: &BidAskFlowPattern,
+    y: f64,
+) {
     let (label, shape, color) = match pattern.kind {
         BidAskFlowPatternKind::Bullish => ("alcista", MarkerShape::Up, LIME),
         BidAskFlowPatternKind::Bearish => ("bajista", MarkerShape::Down, RED),
@@ -205,7 +299,7 @@ fn draw_pattern(plot_ui: &mut egui_plot::PlotUi<'_>, chart_id: u64, pattern: &Bi
     let name = format!("Patrón {label}\n{}", pattern.names.join(", "));
 
     plot_ui.points(
-        Points::new(name, vec![[pattern.time, pattern.y]])
+        Points::new(name, vec![[pattern.time, y]])
             .id((chart_id, pattern.time.to_bits(), pattern.kind))
             .shape(shape)
             .radius(5.0)
@@ -313,7 +407,9 @@ fn format_quantity(value: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_quantity, inverted_axis_zoom_factor};
+    use crate::charts::{BidAskFlowCandle, BidAskFlowPattern, BidAskFlowPatternKind};
+
+    use super::{format_quantity, heikin_ashi, inverted_axis_zoom_factor, pattern_display_y};
 
     #[test]
     fn vertical_axis_drag_zoom_direction_is_inverted() {
@@ -326,5 +422,68 @@ mod tests {
         assert_eq!(format_quantity(1_234_567.8914), "1,234,567.8914");
         assert_eq!(format_quantity(12.0), "12");
         assert_eq!(format_quantity(f64::INFINITY), "—");
+    }
+
+    #[test]
+    fn heikin_ashi_transforms_flow_ohlc_and_preserves_quantities() {
+        let candles = [
+            BidAskFlowCandle {
+                time: 1.0,
+                open: 0.0,
+                high: 4.0,
+                low: 0.0,
+                close: 4.0,
+                ask_qty: 5.0,
+                bid_qty: 1.0,
+            },
+            BidAskFlowCandle {
+                time: 2.0,
+                open: 4.0,
+                high: 8.0,
+                low: 2.0,
+                close: 6.0,
+                ask_qty: 3.0,
+                bid_qty: 2.0,
+            },
+        ];
+
+        let transformed = heikin_ashi(&candles);
+
+        assert_eq!(transformed[0].open, 2.0);
+        assert_eq!(transformed[0].close, 2.0);
+        assert_eq!(transformed[0].high, 4.0);
+        assert_eq!(transformed[0].low, 0.0);
+        assert_eq!(transformed[1].open, 2.0);
+        assert_eq!(transformed[1].close, 5.0);
+        assert_eq!(transformed[1].high, 8.0);
+        assert_eq!(transformed[1].low, 2.0);
+        assert_eq!(transformed[1].ask_qty, candles[1].ask_qty);
+        assert_eq!(transformed[1].bid_qty, candles[1].bid_qty);
+    }
+
+    #[test]
+    fn pattern_markers_follow_heikin_ashi_extremes() {
+        let source = [BidAskFlowCandle {
+            time: 1.0,
+            open: 1.0,
+            high: 4.0,
+            low: 0.0,
+            close: 3.0,
+            ask_qty: 0.0,
+            bid_qty: 0.0,
+        }];
+        let displayed = [BidAskFlowCandle {
+            high: 5.0,
+            low: -1.0,
+            ..source[0]
+        }];
+        let pattern = BidAskFlowPattern {
+            time: 1.0,
+            y: -2.0,
+            kind: BidAskFlowPatternKind::Bullish,
+            names: Vec::new().into(),
+        };
+
+        assert_eq!(pattern_display_y(&pattern, &source, &displayed), -3.0);
     }
 }

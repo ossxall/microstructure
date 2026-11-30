@@ -124,7 +124,7 @@ The service reads one YAML file. The development defaults are in
 | `redis_ttl_seconds` | `2592000` | Redis dedup-cache lifetime |
 | `questdb_connect` | `ws::addr=localhost:9000` | QuestDB QWP connection string; may include authentication/TLS options |
 | `questdb_sf_dir` | `./data/questdb-sf` | Persistent client store-and-forward directory, relative to `bin/merger` |
-| `health_addr` | `127.0.0.1:8081` | HTTP health endpoint bind address |
+| `health_addr` | `127.0.0.1:8082` | HTTP health endpoint bind address |
 | `log_level` | `info` | Tracing filter |
 
 The merger creates the `ticks` table at startup using

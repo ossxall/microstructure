@@ -181,7 +181,7 @@ mod tests {
         assert_eq!(config.redis_url, "redis://localhost:6379/0");
         assert_eq!(config.redis_key_prefix, "merger:tick:v1");
         assert_eq!(config.questdb_connect, "ws::addr=localhost:9000");
-        assert_eq!(config.health_addr.to_string(), "127.0.0.1:8081");
+        assert_eq!(config.health_addr.to_string(), "127.0.0.1:8082");
         assert_eq!(config.log_level, "debug");
     }
 

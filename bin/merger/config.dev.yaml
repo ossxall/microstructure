@@ -10,5 +10,5 @@ redis_ttl_seconds: 2592000
 questdb_connect: ws::addr=localhost:9000
 questdb_sf_dir: ./data/questdb-sf
 
-health_addr: 127.0.0.1:8081
+health_addr: 127.0.0.1:8082
 log_level: debug
