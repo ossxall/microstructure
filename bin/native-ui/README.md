@@ -52,7 +52,8 @@ El Chart «Trades institucionales» grafica los trades grandes recibidos en Bars
 live (no toma trades del history), con un notional mínimo configurable de
 100 000 por defecto y opciones desde 1 000 hasta 100 000 000. Sus alertas
 BUY/SELL usan `src/assets/up.wav` y `src/assets/down.aiff`; se pueden silenciar
-desde el propio Chart.
+desde el propio Chart. Las alertas del feed activo se procesan aunque el Chart
+esté en otra página.
 
 Arrastra el asa `⠿` de un Chart y suéltalo sobre un borde de otro: arriba/abajo
 para reordenarlos en filas, o a la izquierda/derecha para ponerlos en la misma

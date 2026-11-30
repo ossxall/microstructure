@@ -4,30 +4,11 @@ use egui_plot::{HPlacement, MarkerShape, Plot, PlotPoints, Points};
 use crate::{
     app_log::AppLogger,
     charts::{AggressorSide, ChartIndicatorData, ChartKind, IndicatorSnapshot},
-    market::{ChartSnapshot, FeedStatus},
+    market::ChartSnapshot,
     theme::{GRID, LIME, TEXT},
 };
 
-use super::InstitutionalAudioController;
-
-const DEFAULT_MINIMUM_NOTIONAL: f64 = 100_000.0;
-const MINIMUM_NOTIONAL_OPTIONS: [f64; 15] = [
-    1_000.0,
-    5_000.0,
-    10_000.0,
-    25_000.0,
-    50_000.0,
-    100_000.0,
-    250_000.0,
-    500_000.0,
-    1_000_000.0,
-    2_500_000.0,
-    5_000_000.0,
-    10_000_000.0,
-    25_000_000.0,
-    50_000_000.0,
-    100_000_000.0,
-];
+use super::{DEFAULT_MINIMUM_NOTIONAL, InstitutionalAudioController, MINIMUM_NOTIONAL_OPTIONS};
 const MAX_PLOTTED_TRADES: usize = 250;
 const SELL_RED: Color32 = Color32::from_rgb(255, 0, 0);
 
@@ -37,16 +18,12 @@ pub(crate) fn show(
     feed_id: u64,
     feed: &str,
     timeframe: &str,
-    snapshot: &ChartSnapshot,
+    _snapshot: &ChartSnapshot,
     indicator_snapshot: &IndicatorSnapshot,
     audio: &mut InstitutionalAudioController,
     logger: &AppLogger,
 ) {
-    let settings_id = ui.make_persistent_id(egui::IdSalt::new((
-        "institutional-trades-settings",
-        feed_id,
-        chart_id,
-    )));
+    let settings_id = super::minimum_notional_id(feed_id, chart_id);
     let mut minimum_notional = ui
         .ctx()
         .data(|data| data.get_temp::<f64>(settings_id))
@@ -54,11 +31,7 @@ pub(crate) fn show(
     if !MINIMUM_NOTIONAL_OPTIONS.contains(&minimum_notional) {
         minimum_notional = DEFAULT_MINIMUM_NOTIONAL;
     }
-    let sound_id = ui.make_persistent_id(egui::IdSalt::new((
-        "institutional-trades-sound",
-        feed_id,
-        chart_id,
-    )));
+    let sound_id = super::sound_enabled_id(feed_id, chart_id);
     let mut sound_enabled = ui
         .ctx()
         .data(|data| data.get_temp::<bool>(sound_id))
@@ -140,17 +113,6 @@ pub(crate) fn show(
         });
         return;
     };
-
-    audio.update(
-        feed_id,
-        chart_id,
-        &data.trades,
-        minimum_notional,
-        sound_enabled,
-        matches!(snapshot.status, FeedStatus::Live),
-        feed,
-        logger,
-    );
 
     let significant = data
         .trades

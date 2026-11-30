@@ -84,6 +84,7 @@ pub struct ChartApp {
     logger: AppLogger,
     momentum_audio: MomentumAudioController,
     institutional_audio: charts::institutional::InstitutionalAudioController,
+    institutional_audio_feed_id: Option<u64>,
     bar_close_audio: crate::bar_close_audio::BarCloseAudioController,
     logs_open: bool,
     info_bar_visible: bool,
@@ -140,6 +141,7 @@ impl ChartApp {
             logger,
             momentum_audio: MomentumAudioController::default(),
             institutional_audio: charts::institutional::InstitutionalAudioController::default(),
+            institutional_audio_feed_id: None,
             bar_close_audio: crate::bar_close_audio::BarCloseAudioController::default(),
             logs_open: false,
             info_bar_visible: false,
@@ -473,6 +475,37 @@ impl ChartApp {
         for (feed_id, feed) in closed_bars {
             self.bar_close_audio
                 .play_close_bell(feed_id, &feed, &self.logger);
+        }
+    }
+
+    fn update_institutional_audio(&mut self, ctx: &egui::Context) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            self.institutional_audio_feed_id = None;
+            return;
+        };
+        let feed_id = tab.feed_id;
+        let feed = feed_label(&tab.key);
+        let allow_sounds = self.institutional_audio_feed_id == Some(feed_id);
+        self.institutional_audio_feed_id = Some(feed_id);
+        let snapshot = tab.snapshot_rx.borrow().clone();
+        let indicators = tab.indicator_rx.borrow().clone();
+
+        for chart in tab
+            .charts
+            .iter()
+            .filter(|chart| chart.kind == ChartKind::InstitutionalTrades)
+        {
+            charts::institutional::update_audio(
+                ctx,
+                &mut self.institutional_audio,
+                chart.id,
+                feed_id,
+                &feed,
+                &snapshot,
+                &indicators,
+                allow_sounds,
+                &self.logger,
+            );
         }
     }
 
@@ -1140,6 +1173,7 @@ impl eframe::App for ChartApp {
             .frame(egui::Frame::new().fill(BACKGROUND).inner_margin(14.0))
             .show(ui, |ui| {
                 self.show_tabs(ui);
+                self.update_institutional_audio(ui.ctx());
                 self.update_bar_close_sounds(ui.ctx());
                 ui.separator();
                 ui.add_space(8.0);
