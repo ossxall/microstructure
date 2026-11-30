@@ -87,6 +87,8 @@ pub struct BarSnapshot {
     pub candle: Candle,
     pub revision: u64,
     pub is_final: bool,
+    /// True when this Bar was received from the live WebSocket feed.
+    pub is_live: bool,
     /// True when the feed supplied different contents for the same Bar
     /// identity and revision.
     pub revision_conflict: bool,
@@ -148,6 +150,7 @@ struct StoredBar {
     candle: Candle,
     revision: u64,
     is_final: bool,
+    is_live: bool,
     revision_conflict: bool,
     event_id: Option<String>,
     trade_count: Option<u64>,
@@ -545,6 +548,7 @@ fn parse_bar(
         candle,
         revision,
         is_final,
+        is_live: !is_history,
         revision_conflict: false,
         event_id,
         trade_count,
@@ -558,6 +562,7 @@ fn snapshot_bar(bar: &StoredBar) -> BarSnapshot {
         candle: bar.candle,
         revision: bar.revision,
         is_final: bar.is_final,
+        is_live: bar.is_live,
         revision_conflict: bar.revision_conflict,
         payload: bar.payload.clone(),
     }
@@ -576,6 +581,7 @@ pub(crate) fn test_bar_snapshot(
         candle,
         revision,
         is_final,
+        is_live: false,
         revision_conflict,
         payload: Arc::new(payload),
     }
@@ -655,6 +661,12 @@ fn upsert_bar(bars: &mut BTreeMap<u64, StoredBar>, incoming: StoredBar) -> bool 
                 && !current.revision_conflict
             {
                 current.revision_conflict = true;
+                current.is_live |= incoming.is_live;
+                return true;
+            }
+            if incoming.is_live && !current.is_live {
+                current.is_live = true;
+                current.payload = incoming.payload;
                 return true;
             }
             return false;
@@ -791,6 +803,7 @@ mod tests {
         assert_eq!(history_snapshot.attributes()["raw_ticks"][0]["id"], "1");
         assert_eq!(history_snapshot.revision, 1);
         assert!(history_snapshot.is_final);
+        assert!(!history_snapshot.is_live);
         assert!(std::sync::Arc::ptr_eq(
             &history.payload,
             &history_snapshot.payload
@@ -810,10 +823,27 @@ mod tests {
         );
         assert_eq!(live_snapshot.source_payload()["event_id"], "bar:live:3:abc");
         assert!(!live_snapshot.is_final);
+        assert!(live_snapshot.is_live);
         assert!(std::sync::Arc::ptr_eq(
             &live.payload,
             &live_snapshot.payload
         ));
+    }
+
+    #[test]
+    fn matching_live_final_marks_history_bar_as_live_sourced() {
+        let mut bars = BTreeMap::new();
+        let history = parse_bar(full_bar("60000", "1", "3"), true, true, true).unwrap();
+        bars.insert(60_000, history);
+        let live_final = json!({
+            "event_id": "bar:final:1",
+            "is_final": true,
+            "data": full_bar("60000", "1", "3")
+        });
+        let live = parse_bar(live_final, false, true, true).unwrap();
+
+        assert!(upsert_bar(&mut bars, live));
+        assert!(snapshot_bar(bars.get(&60_000).unwrap()).is_live);
     }
 
     #[test]

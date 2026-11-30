@@ -48,6 +48,11 @@ desde el chart. Al elegir ventanas más largas solicita más history del mismo f
 Momentum replica el suavizado 14, la referencia de intensidad 100, el peso de
 flujo 0,5, el tope 3 y el calentamiento de 30 Bars de la UI web, y marca Bars
 con integridad dudosa.
+El Chart «Trades institucionales» grafica los trades grandes recibidos en Bars
+live (no toma trades del history), con un notional mínimo configurable de
+100 000 por defecto y opciones desde 1 000 hasta 100 000 000. Sus alertas
+BUY/SELL usan `src/assets/up.wav` y `src/assets/down.aiff`; se pueden silenciar
+desde el propio Chart.
 
 Arrastra el asa `⠿` de un Chart y suéltalo sobre un borde de otro: arriba/abajo
 para reordenarlos en filas, o a la izquierda/derecha para ponerlos en la misma

@@ -83,6 +83,7 @@ pub struct ChartApp {
     egui_ctx: egui::Context,
     logger: AppLogger,
     momentum_audio: MomentumAudioController,
+    institutional_audio: charts::institutional::InstitutionalAudioController,
     bar_close_audio: crate::bar_close_audio::BarCloseAudioController,
     logs_open: bool,
     info_bar_visible: bool,
@@ -138,6 +139,7 @@ impl ChartApp {
             egui_ctx: cc.egui_ctx.clone(),
             logger,
             momentum_audio: MomentumAudioController::default(),
+            institutional_audio: charts::institutional::InstitutionalAudioController::default(),
             bar_close_audio: crate::bar_close_audio::BarCloseAudioController::default(),
             logs_open: false,
             info_bar_visible: false,
@@ -482,6 +484,7 @@ impl ChartApp {
         let active_tab_closed = self.active_tab == index;
         let tab = self.tabs.remove(index);
         self.momentum_audio.remove_feed(tab.feed_id);
+        self.institutional_audio.remove_feed(tab.feed_id);
         self.bar_close_audio.remove_feed(tab.feed_id);
         self.logger.info(
             Some(feed_label(&tab.key)),
@@ -612,6 +615,7 @@ impl ChartApp {
             return;
         }
         self.momentum_audio.remove_chart(feed_id, chart_id);
+        self.institutional_audio.remove_chart(feed_id, chart_id);
         tab.active_chart_page = tab
             .active_chart_page
             .min(chart_page_count(tab.charts.len()) - 1);
@@ -1188,6 +1192,7 @@ impl eframe::App for ChartApp {
                     &indicators,
                     &self.logger,
                     &mut self.momentum_audio,
+                    &mut self.institutional_audio,
                     self.chart_layout_revision,
                     chart_area,
                     default_pos,
