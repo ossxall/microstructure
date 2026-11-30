@@ -2,7 +2,7 @@
 """Volume profile 3D en vivo (Binance USDⓈ-M Futures), ventana móvil de 24 h.
 
 Instalar:  pip install requests numpy dash plotly
-Ejecutar:  python volume_profile_3d.py --symbol BTCUSDT
+Ejecutar:  python volume_profile.py --symbol BTCUSDT
 Abrir:     http://127.0.0.1:8050
 
 Los ticks se guardan en SQLite (ticks_<SYMBOL>.db, junto al script). Al
@@ -15,6 +15,7 @@ hacia el presente si es alcista y baja si es bajista. Su altura no es volumen.
 Describe lo ya ocurrido; no predice el precio.
 """
 import argparse
+import re
 import sqlite3
 import threading
 import time
@@ -26,6 +27,14 @@ import plotly.graph_objects as go
 import requests
 from dash import Dash, Input, Output, dcc, html
 from plotly.subplots import make_subplots
+
+from collector_utils import (
+    DB_PRUNE_ACTIVE_INTERVAL,
+    DB_PRUNE_IDLE_INTERVAL,
+    DB_RETENTION_MS,
+    prune_old_ticks,
+    wait_for_retry,
+)
 
 URL = "https://fapi.binance.com/fapi/v1/aggTrades"
 MIN_MS = 60_000
@@ -61,13 +70,14 @@ class Ventana:
         self.cargando = True
         self.error = None
         self.session = requests.Session()
+        self.next_db_prune = 0.0
 
     def _get(self, **params):
         params.update(symbol=self.symbol, limit=1000)
         while True:
             r = self.session.get(URL, params=params, timeout=15)
             if r.status_code in (418, 429):  # límite de peticiones
-                time.sleep(int(r.headers.get("Retry-After", 60)))
+                wait_for_retry(r.headers.get("Retry-After"))
                 continue
             if not r.ok:
                 raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
@@ -76,37 +86,78 @@ class Ventana:
 
     def _abrir_db(self):
         """Abre la base y recarga en memoria lo guardado de las últimas 24 h."""
-        self.db = sqlite3.connect(self.db_path)
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("""CREATE TABLE IF NOT EXISTS ticks (
-            a INTEGER PRIMARY KEY,   -- id del aggTrade
-            T INTEGER NOT NULL,      -- timestamp en ms (UTC)
-            p REAL NOT NULL,         -- precio
-            q REAL NOT NULL,         -- cantidad
-            m INTEGER NOT NULL       -- 1 = el comprador era maker
-        )""")
-        self.db.execute("CREATE INDEX IF NOT EXISTS idx_ticks_T ON ticks (T)")
-        ultimo = self.db.execute(
-            "SELECT a, T FROM ticks ORDER BY a DESC LIMIT 1").fetchone()
-        if ultimo is None:
-            return
-        desde = (ahora_ms() - VENTANA_MS) // MIN_MS * MIN_MS
-        filas = self.db.execute(
-            "SELECT T / ?, p, SUM(q) FROM ticks WHERE T >= ? GROUP BY 1, 2",
-            (MIN_MS, desde))
-        with self.lock:
-            for minuto, precio, vol in filas:
-                self.minutos[minuto][precio] = vol
-            for minuto, d in self.db.execute(
+        db = sqlite3.connect(self.db_path, timeout=30)
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA busy_timeout=30000")
+            db.execute("""CREATE TABLE IF NOT EXISTS ticks (
+                a INTEGER PRIMARY KEY,   -- id del aggTrade
+                T INTEGER NOT NULL,      -- timestamp en ms (UTC)
+                p REAL NOT NULL,         -- precio
+                q REAL NOT NULL,         -- cantidad
+                m INTEGER NOT NULL       -- 1 = el comprador era maker
+            )""")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_ticks_T ON ticks (T)")
+
+            minutos = defaultdict(lambda: defaultdict(float))
+            delta = defaultdict(float)
+            cierre = {}
+            ultimo = None
+            db.execute("BEGIN")
+            ultimo = db.execute(
+                "SELECT a, T FROM ticks ORDER BY a DESC LIMIT 1"
+            ).fetchone()
+            if ultimo is not None:
+                desde = (ahora_ms() - VENTANA_MS) // MIN_MS * MIN_MS
+                for minuto, precio, vol in db.execute(
+                    "SELECT T / ?, p, SUM(q) FROM ticks "
+                    "WHERE T >= ? GROUP BY 1, 2",
+                    (MIN_MS, desde),
+                ):
+                    minutos[minuto][precio] = vol
+                for minuto, d in db.execute(
                     "SELECT T / ?, SUM(CASE WHEN m THEN -q ELSE q END) "
-                    "FROM ticks WHERE T >= ? GROUP BY 1", (MIN_MS, desde)):
-                self.delta[minuto] = d
-            for minuto, precio in self.db.execute(
-                    "SELECT T / ?, p FROM ticks WHERE a IN (SELECT MAX(a) FROM ticks "
-                    "WHERE T >= ? GROUP BY T / ?)", (MIN_MS, desde, MIN_MS)):
-                self.cierre[minuto] = precio
-            self.next_id = ultimo[0] + 1
-            self.ultimo_ts = ultimo[1]
+                    "FROM ticks WHERE T >= ? GROUP BY 1",
+                    (MIN_MS, desde),
+                ):
+                    delta[minuto] = d
+                for minuto, precio in db.execute(
+                    "SELECT T / ?, p FROM ticks WHERE a IN "
+                    "(SELECT MAX(a) FROM ticks WHERE T >= ? GROUP BY T / ?)",
+                    (MIN_MS, desde, MIN_MS),
+                ):
+                    cierre[minuto] = precio
+            db.commit()
+        except Exception:
+            try:
+                db.rollback()
+            finally:
+                db.close()
+            raise
+
+        self.db = db
+        with self.lock:
+            self.minutos = minutos
+            self.delta = delta
+            self.cierre = cierre
+            self.next_id = ultimo[0] + 1 if ultimo else None
+            self.ultimo_ts = ultimo[1] if ultimo else None
+
+    def _cerrar_db(self):
+        db, self.db = self.db, None
+        if db is not None:
+            try:
+                db.close()
+            except sqlite3.Error:
+                pass
+
+    def _podar_db_si_corresponde(self):
+        now = time.monotonic()
+        if now < self.next_db_prune:
+            return
+        deleted = prune_old_ticks(self.db, ahora_ms() - DB_RETENTION_MS)
+        interval = DB_PRUNE_ACTIVE_INTERVAL if deleted else DB_PRUNE_IDLE_INTERVAL
+        self.next_db_prune = time.monotonic() + interval
 
     def _agregar(self, trades):
         # Primero a disco: si falla, next_id no avanza y se reintenta
@@ -148,6 +199,7 @@ class Ventana:
             try:
                 if self.db is None:
                     self._abrir_db()
+                self._podar_db_si_corresponde()
                 # Sin datos guardados, o demasiado viejos para reanudar por ID
                 if self.next_id is None or self.ultimo_ts < ahora_ms() - MAX_REANUDAR_MS:
                     self.cargando = True
@@ -164,7 +216,12 @@ class Ventana:
                     time.sleep(2)
                 self._podar()
                 self.error = None
-            except (requests.RequestException, RuntimeError, sqlite3.Error) as e:
+            except sqlite3.Error as e:
+                self._cerrar_db()
+                self.error = str(e)
+                print("Error SQLite:", e)
+                time.sleep(10)
+            except Exception as e:
                 self.error = str(e)
                 print("Error:", e)
                 time.sleep(10)
@@ -419,13 +476,19 @@ def main():
     args = ap.parse_args()
     if not 1 <= args.slice <= 720 or 1440 % args.slice:
         ap.error("--slice debe dividir 1440 (ej. 5, 10, 15, 30, 60)")
-    if args.bins < 2:
-        ap.error("--bins debe ser 2 o más")
+    if not 2 <= args.bins <= 1000:
+        ap.error("--bins debe estar entre 2 y 1000")
 
     if not 0.5 <= args.horizonte <= 24:
         ap.error("--horizonte debe estar entre 0.5 y 24")
+    if not 1 <= args.refresco <= 3600:
+        ap.error("--refresco debe estar entre 1 y 3600 segundos")
+    if not 1 <= args.port <= 65535:
+        ap.error("--port debe estar entre 1 y 65535")
 
     symbol = args.symbol.upper()
+    if not re.fullmatch(r"[A-Z0-9]{1,30}", symbol):
+        ap.error("--symbol solo puede contener letras ASCII y números")
     db_path = args.db or Path(__file__).resolve().parent / f"ticks_{symbol}.db"
     ventana = Ventana(symbol, db_path)
     threading.Thread(target=ventana.correr, daemon=True).start()

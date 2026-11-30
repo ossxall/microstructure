@@ -3,9 +3,11 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from absorption_3d import (
     BAR_MS,
+    TickCollector,
     absorption_points,
     absorption_surface,
     create_figure,
@@ -14,6 +16,18 @@ from absorption_3d import (
 
 
 class AbsorptionTests(unittest.TestCase):
+    @patch("absorption_3d.sqlite3.connect")
+    def test_database_setup_failure_does_not_keep_a_partial_connection(self, connect):
+        db = connect.return_value
+        db.execute.side_effect = sqlite3.OperationalError("database is locked")
+        collector = TickCollector("BTCUSDT", "unused.db")
+
+        with self.assertRaises(sqlite3.OperationalError):
+            collector._open_db()
+
+        self.assertIsNone(collector.db)
+        db.close.assert_called_once()
+
     def test_buy_pressure_rejected_near_high_is_sell_absorption(self):
         candle = {
             "time": 0,
@@ -69,6 +83,26 @@ class AbsorptionTests(unittest.TestCase):
         }
 
         self.assertEqual(absorption_points([candle], price_step=0.1), [])
+
+    def test_max_points_caps_events_during_collection(self):
+        candle = {
+            "time": 0,
+            "open": 100.0,
+            "close": 100.6,
+            "high": 101.0,
+            "low": 98.0,
+            "buy": 200.0,
+            "sell": 800.0,
+            "levels": [
+                {"price": 98.5, "buy": 10.0, "sell": 500.0},
+                {"price": 99.2, "buy": 20.0, "sell": 200.0},
+                {"price": 99.4, "buy": 5.0, "sell": 100.0},
+            ],
+        }
+
+        events = absorption_points([candle], price_step=0.1, max_points=1)
+
+        self.assertEqual(len(events), 1)
 
     def test_load_candles_uses_utc_five_minute_boundaries(self):
         with tempfile.TemporaryDirectory() as directory:

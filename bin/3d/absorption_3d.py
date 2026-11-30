@@ -15,7 +15,9 @@ Abrir: http://127.0.0.1:8051
 """
 
 import argparse
+import heapq
 import math
+import re
 import sqlite3
 import threading
 import time
@@ -26,10 +28,18 @@ import plotly.graph_objects as go
 import requests
 from dash import Dash, Input, Output, dcc, html
 
+from collector_utils import (
+    DB_PRUNE_ACTIVE_INTERVAL,
+    DB_PRUNE_IDLE_INTERVAL,
+    DB_RETENTION_MS,
+    prune_old_ticks,
+    wait_for_retry,
+)
+
 URL = "https://fapi.binance.com/fapi/v1/aggTrades"
 BAR_MS = 5 * 60_000
 HOUR_MS = 60 * 60_000
-HISTORY_MS = 24 * HOUR_MS
+HISTORY_MS = 48 * HOUR_MS
 MAX_RESUME_MS = 47 * HOUR_MS
 STALE_MS = 5 * 60_000
 REQUEST_PAUSE = 0.6
@@ -54,13 +64,14 @@ class TickCollector:
         self.loading = True
         self.error = None
         self.session = requests.Session()
+        self.next_db_prune = 0.0
 
     def _get(self, **params):
         params.update(symbol=self.symbol, limit=1000)
         while True:
             response = self.session.get(URL, params=params, timeout=15)
             if response.status_code in (418, 429):
-                time.sleep(int(response.headers.get("Retry-After", 60)))
+                wait_for_retry(response.headers.get("Retry-After"))
                 continue
             if not response.ok:
                 raise RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")
@@ -68,24 +79,48 @@ class TickCollector:
             return response.json()
 
     def _open_db(self):
-        self.db = sqlite3.connect(self.db_path, timeout=30)
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA busy_timeout=30000")
-        self.db.execute(
-            """CREATE TABLE IF NOT EXISTS ticks (
-                a INTEGER PRIMARY KEY,
-                T INTEGER NOT NULL,
-                p REAL NOT NULL,
-                q REAL NOT NULL,
-                m INTEGER NOT NULL
-            )"""
-        )
-        self.db.execute("CREATE INDEX IF NOT EXISTS idx_ticks_T ON ticks (T)")
-        latest = self.db.execute(
-            "SELECT a, T FROM ticks ORDER BY a DESC LIMIT 1"
-        ).fetchone()
+        db = sqlite3.connect(self.db_path, timeout=30)
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA busy_timeout=30000")
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS ticks (
+                    a INTEGER PRIMARY KEY,
+                    T INTEGER NOT NULL,
+                    p REAL NOT NULL,
+                    q REAL NOT NULL,
+                    m INTEGER NOT NULL
+                )"""
+            )
+            db.execute("CREATE INDEX IF NOT EXISTS idx_ticks_T ON ticks (T)")
+            latest = db.execute(
+                "SELECT a, T FROM ticks ORDER BY a DESC LIMIT 1"
+            ).fetchone()
+        except Exception:
+            try:
+                db.close()
+            except sqlite3.Error:
+                pass
+            raise
+        self.db = db
         if latest:
             self.next_id, self.last_ts = latest[0] + 1, latest[1]
+
+    def _close_db(self):
+        db, self.db = self.db, None
+        if db is not None:
+            try:
+                db.close()
+            except sqlite3.Error:
+                pass
+
+    def _prune_db_if_due(self):
+        now = time.monotonic()
+        if now < self.next_db_prune:
+            return
+        deleted = prune_old_ticks(self.db, now_ms() - DB_RETENTION_MS)
+        interval = DB_PRUNE_ACTIVE_INTERVAL if deleted else DB_PRUNE_IDLE_INTERVAL
+        self.next_db_prune = time.monotonic() + interval
 
     def _add(self, trades):
         with self.db:
@@ -113,6 +148,7 @@ class TickCollector:
             try:
                 if self.db is None:
                     self._open_db()
+                self._prune_db_if_due()
                 if self.next_id is None or self.last_ts < now_ms() - MAX_RESUME_MS:
                     self.loading = True
                     self.next_id = None
@@ -127,7 +163,12 @@ class TickCollector:
                     self.loading = False
                     time.sleep(2)
                 self.error = None
-            except (requests.RequestException, RuntimeError, sqlite3.Error) as exc:
+            except sqlite3.Error as exc:
+                self._close_db()
+                self.error = str(exc)
+                print("Error SQLite:", exc)
+                time.sleep(10)
+            except Exception as exc:
                 self.error = str(exc)
                 print("Error descargando ticks:", exc)
                 time.sleep(10)
@@ -196,9 +237,13 @@ def load_candles(db_path, start_ms):
     return [candles[key] for key in sorted(candles)]
 
 
-def absorption_points(candles, price_step, min_strength=0.08):
+def absorption_points(candles, price_step, min_strength=0.08, max_points=None):
     """Devuelve niveles con flujo agresor dominante y respuesta de precio débil."""
+    if max_points is not None and max_points < 1:
+        raise ValueError("max_points debe ser positivo")
     events = []
+    top_events = []
+    sequence = 0
     for bar in candles:
         buy, sell = bar["buy"], bar["sell"]
         total = buy + sell
@@ -245,17 +290,26 @@ def absorption_points(candles, price_step, min_strength=0.08):
             score = aggressive * local_imbalance * strength
             if score <= 0:
                 continue
-            events.append(
-                {
-                    "time": bar["time"],
-                    "price": price,
-                    "score": score,
-                    "aggressive_volume": aggressive,
-                    "strength": strength,
-                    "kind": "buy" if is_buy_absorption else "sell",
-                    "delta": delta,
-                }
-            )
+            event = {
+                "time": bar["time"],
+                "price": price,
+                "score": score,
+                "aggressive_volume": aggressive,
+                "strength": strength,
+                "kind": "buy" if is_buy_absorption else "sell",
+                "delta": delta,
+            }
+            if max_points is None:
+                events.append(event)
+            else:
+                item = (score, sequence, event)
+                if len(top_events) < max_points:
+                    heapq.heappush(top_events, item)
+                elif item[:2] > top_events[0][:2]:
+                    heapq.heapreplace(top_events, item)
+                sequence += 1
+    if max_points is not None:
+        events = [item[2] for item in top_events]
     return events
 
 
@@ -321,11 +375,9 @@ def create_figure(candles, args, status):
     high = max(bar["high"] for bar in candles)
     auto_step = max((high - low) / args.price_bins, abs(high) * 1e-8, 1e-8)
     price_step = args.price_step or auto_step
-    events = absorption_points(candles, price_step, args.min_strength)
-    if len(events) > args.max_points:
-        events = sorted(events, key=lambda event: event["score"], reverse=True)[
-            : args.max_points
-        ]
+    events = absorption_points(
+        candles, price_step, args.min_strength, args.max_points
+    )
 
     close_times = [
         datetime.fromtimestamp(bar["time"] / 1000, timezone.utc).strftime(
@@ -438,14 +490,22 @@ def main():
     args = parser.parse_args()
     if not 0 < args.hours <= 48:
         parser.error("--hours debe estar entre 0 y 48")
-    if args.price_bins < 2 or args.price_step < 0:
-        parser.error("--price-bins debe ser >= 2 y --price-step no puede ser negativo")
+    if args.price_bins < 2 or args.price_bins > 500:
+        parser.error("--price-bins debe estar entre 2 y 500")
+    if not math.isfinite(args.price_step) or args.price_step < 0:
+        parser.error("--price-step debe ser un número finito no negativo")
     if not 0 <= args.min_strength <= 1 or args.max_points < 1:
         parser.error("--min-strength debe estar entre 0 y 1 y --max-points debe ser positivo")
-    if args.refresh < 1:
-        parser.error("--refresh debe ser al menos 1 segundo")
+    if args.max_points > 100_000:
+        parser.error("--max-points no puede superar 100000")
+    if not 1 <= args.refresh <= 3600:
+        parser.error("--refresh debe estar entre 1 y 3600 segundos")
+    if not 1 <= args.port <= 65535:
+        parser.error("--port debe estar entre 1 y 65535")
 
     args.symbol = args.symbol.upper()
+    if not re.fullmatch(r"[A-Z0-9]{1,30}", args.symbol):
+        parser.error("--symbol solo puede contener letras ASCII y números")
     db_path = args.db or Path(__file__).resolve().parent / f"ticks_{args.symbol}.db"
     collector = TickCollector(args.symbol, db_path)
     threading.Thread(target=collector.run, daemon=True).start()
