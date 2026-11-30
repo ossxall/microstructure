@@ -1,9 +1,12 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-    mpsc,
+use std::{
+    collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Color32, RichText};
 use tokio::sync::watch;
@@ -30,6 +33,10 @@ struct ChartTab {
     active_chart_page: usize,
     requested_history: u64,
     _calculation_tx: mpsc::Sender<crate::market::CalculationInput>,
+    bar_close_rx: mpsc::Receiver<u64>,
+    pending_bar_close_timestamps_ms: BTreeSet<u64>,
+    last_bell_timestamp_ms: Option<u64>,
+    countdown_zero_timestamp_ms: Option<u64>,
     snapshot_rx: watch::Receiver<Arc<ChartSnapshot>>,
     indicator_rx: watch::Receiver<Arc<IndicatorSnapshot>>,
     indicator_plan_tx: watch::Sender<Arc<[Chart]>>,
@@ -76,6 +83,7 @@ pub struct ChartApp {
     egui_ctx: egui::Context,
     logger: AppLogger,
     momentum_audio: MomentumAudioController,
+    bar_close_audio: crate::bar_close_audio::BarCloseAudioController,
     logs_open: bool,
     info_bar_visible: bool,
     chart_layout_revision: u64,
@@ -130,6 +138,7 @@ impl ChartApp {
             egui_ctx: cc.egui_ctx.clone(),
             logger,
             momentum_audio: MomentumAudioController::default(),
+            bar_close_audio: crate::bar_close_audio::BarCloseAudioController::default(),
             logs_open: false,
             info_bar_visible: false,
             chart_layout_revision: 0,
@@ -276,6 +285,7 @@ impl ChartApp {
         let subscribe_live = requests.iter().any(|request| request.live);
 
         let (calculation_tx, calculation_rx) = mpsc::channel();
+        let (bar_close_tx, bar_close_rx) = mpsc::channel();
         let (snapshot_tx, snapshot_rx) = watch::channel(Arc::new(ChartSnapshot::default()));
         let (indicator_tx, indicator_rx) = watch::channel(Arc::new(IndicatorSnapshot::default()));
         let (indicator_plan_tx, indicator_plan_rx) =
@@ -316,6 +326,7 @@ impl ChartApp {
             active_feed_id: self.active_feed_id.clone(),
             feed_key: key.clone(),
             logger: self.logger.clone(),
+            bar_close_tx,
         });
 
         self.logger.info(
@@ -329,6 +340,10 @@ impl ChartApp {
             active_chart_page: 0,
             requested_history,
             _calculation_tx: calculation_tx,
+            bar_close_rx,
+            pending_bar_close_timestamps_ms: BTreeSet::new(),
+            last_bell_timestamp_ms: None,
+            countdown_zero_timestamp_ms: None,
             snapshot_rx,
             indicator_rx,
             indicator_plan_tx,
@@ -379,6 +394,74 @@ impl ChartApp {
         }
     }
 
+    fn update_bar_close_sounds(&mut self, ctx: &egui::Context) {
+        let now_ms = unix_time_ms();
+        let mut next_close_delay_ms = None;
+        let mut closed_bars = Vec::new();
+        let mut feeds_to_prepare = Vec::new();
+
+        for tab in &mut self.tabs {
+            tab.countdown_zero_timestamp_ms = None;
+            while let Ok(timestamp_ms) = tab.bar_close_rx.try_recv() {
+                tab.pending_bar_close_timestamps_ms.insert(timestamp_ms);
+            }
+
+            let snapshot = tab.snapshot_rx.borrow().clone();
+            if let Some(live_bar) = snapshot.full_bars.last().filter(|bar| !bar.is_final) {
+                if bar_close_timestamp_ms(live_bar.timestamp_ms, &tab.key.timeframe)
+                    .is_some_and(|close_timestamp_ms| close_timestamp_ms > now_ms)
+                {
+                    tab.pending_bar_close_timestamps_ms
+                        .insert(live_bar.timestamp_ms);
+                }
+            }
+
+            let mut due_timestamps = Vec::new();
+            for timestamp_ms in &tab.pending_bar_close_timestamps_ms {
+                let Some(close_timestamp_ms) =
+                    bar_close_timestamp_ms(*timestamp_ms, &tab.key.timeframe)
+                else {
+                    continue;
+                };
+                let delay_ms = close_timestamp_ms.saturating_sub(now_ms);
+                if bar_close_countdown_seconds(*timestamp_ms, &tab.key.timeframe, now_ms) == Some(0)
+                {
+                    due_timestamps.push(*timestamp_ms);
+                } else {
+                    next_close_delay_ms = Some(
+                        next_close_delay_ms.map_or(delay_ms, |current: u64| current.min(delay_ms)),
+                    );
+                }
+            }
+
+            for timestamp_ms in due_timestamps {
+                tab.pending_bar_close_timestamps_ms.remove(&timestamp_ms);
+                if tab
+                    .last_bell_timestamp_ms
+                    .is_none_or(|last| timestamp_ms > last)
+                {
+                    tab.last_bell_timestamp_ms = Some(timestamp_ms);
+                    tab.countdown_zero_timestamp_ms = Some(timestamp_ms);
+                    closed_bars.push((tab.feed_id, feed_label(&tab.key)));
+                }
+            }
+            if !tab.pending_bar_close_timestamps_ms.is_empty() {
+                feeds_to_prepare.push((tab.feed_id, feed_label(&tab.key)));
+            }
+        }
+
+        if let Some(delay_ms) = next_close_delay_ms {
+            ctx.request_repaint_after(Duration::from_millis(delay_ms));
+        }
+        for (feed_id, feed) in feeds_to_prepare {
+            self.bar_close_audio.prepare(feed_id, &feed, &self.logger);
+        }
+        for (feed_id, feed) in closed_bars {
+            self.bar_close_audio
+                .play_close_bell(feed_id, &feed, &self.logger);
+        }
+    }
+
     fn close_tab(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
@@ -386,6 +469,7 @@ impl ChartApp {
 
         let tab = self.tabs.remove(index);
         self.momentum_audio.remove_feed(tab.feed_id);
+        self.bar_close_audio.remove_feed(tab.feed_id);
         self.logger.info(
             Some(feed_label(&tab.key)),
             "Tab cerrada; cancelando feed y cálculo",
@@ -977,12 +1061,11 @@ impl ChartApp {
                     page: tab.active_chart_page + 1,
                 });
             }
-            let countdown = snapshot.full_bars.last().and_then(|bar| {
-                bar_close_countdown_seconds(
-                    bar.timestamp_ms,
-                    &tab.key.timeframe,
-                    unix_time_ms(),
-                )
+            let countdown_timestamp_ms = tab
+                .countdown_zero_timestamp_ms
+                .or_else(|| snapshot.full_bars.last().map(|bar| bar.timestamp_ms));
+            let countdown = countdown_timestamp_ms.and_then(|timestamp_ms| {
+                bar_close_countdown_seconds(timestamp_ms, &tab.key.timeframe, unix_time_ms())
             });
             ui.with_layout(
                 egui::Layout::right_to_left(egui::Align::Center),
@@ -1028,6 +1111,8 @@ impl ChartApp {
 
 impl eframe::App for ChartApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.update_bar_close_sounds(ui.ctx());
+
         let mut action = self.chart_page_keyboard_action(ui.ctx());
         let mut chart_area = None;
         egui::CentralPanel::default()
@@ -1149,9 +1234,12 @@ fn timeframe_millis(timeframe: &str) -> Option<u64> {
 }
 
 fn bar_close_countdown_seconds(bar_timestamp_ms: u64, timeframe: &str, now_ms: u64) -> Option<u64> {
-    let interval_ms = timeframe_millis(timeframe)?;
-    let close_timestamp_ms = bar_timestamp_ms.saturating_add(interval_ms);
+    let close_timestamp_ms = bar_close_timestamp_ms(bar_timestamp_ms, timeframe)?;
     Some(close_timestamp_ms.saturating_sub(now_ms).div_ceil(1_000))
+}
+
+fn bar_close_timestamp_ms(bar_timestamp_ms: u64, timeframe: &str) -> Option<u64> {
+    Some(bar_timestamp_ms.saturating_add(timeframe_millis(timeframe)?))
 }
 
 fn unix_time_ms() -> u64 {
@@ -1256,9 +1344,9 @@ mod tests {
 
     use super::{
         ChartLayout, MAX_CHART_PAGES, MAX_CHARTS, add_chart_to_layout, bar_close_countdown_seconds,
-        calculate_stop_loss_prices, chart_page_count, chart_page_range, chart_window_geometry,
-        format_countdown, format_market_price, remove_chart_from_layout, source_label,
-        symbols_for_source,
+        bar_close_timestamp_ms, calculate_stop_loss_prices, chart_page_count, chart_page_range,
+        chart_window_geometry, format_countdown, format_market_price, remove_chart_from_layout,
+        source_label, symbols_for_source,
     };
     use eframe::egui::{Rect, pos2};
 
@@ -1364,6 +1452,8 @@ mod tests {
 
     #[test]
     fn bar_close_countdown_uses_the_tab_timeframe_and_last_bar_timestamp() {
+        assert_eq!(bar_close_timestamp_ms(1_000_000, "5m"), Some(1_300_000));
+        assert_eq!(bar_close_timestamp_ms(1_000_000, "unknown"), None);
         assert_eq!(
             bar_close_countdown_seconds(1_000_000, "5m", 1_004_000),
             Some(296)

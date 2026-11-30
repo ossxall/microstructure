@@ -1,5 +1,6 @@
 mod app;
 mod app_log;
+mod bar_close_audio;
 mod charts;
 mod market;
 mod network;
