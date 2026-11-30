@@ -273,7 +273,7 @@ mod tests {
         assert_eq!(format_price(12.3456), "12.3456");
         assert_eq!(format_notional(125_000.0), "$125.0k");
         assert_eq!(format_notional(2_500_000.0), "$2.50M");
-        assert_eq!(format_notional_full(100_000.0), "$100.000");
+        assert_eq!(format_notional_full(50_000.0), "$50.000");
         assert_eq!(format_notional_full(100_000_000.0), "$100.000.000");
     }
 
@@ -281,6 +281,7 @@ mod tests {
     fn selector_covers_the_requested_notional_range_and_default() {
         assert_eq!(MINIMUM_NOTIONAL_OPTIONS.first(), Some(&1_000.0));
         assert_eq!(MINIMUM_NOTIONAL_OPTIONS.last(), Some(&100_000_000.0));
+        assert_eq!(DEFAULT_MINIMUM_NOTIONAL, 50_000.0);
         assert!(MINIMUM_NOTIONAL_OPTIONS.contains(&DEFAULT_MINIMUM_NOTIONAL));
     }
 }

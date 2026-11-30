@@ -17,7 +17,7 @@ pub(super) use render::show;
 
 pub(super) const TITLE: &str = "TRADES INSTITUCIONALES · LIVE";
 pub(super) const MENU_LABEL: &str = "Trades institucionales";
-const DEFAULT_MINIMUM_NOTIONAL: f64 = 100_000.0;
+const DEFAULT_MINIMUM_NOTIONAL: f64 = 50_000.0;
 const MINIMUM_NOTIONAL_OPTIONS: [f64; 15] = [
     1_000.0,
     5_000.0,

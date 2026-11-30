@@ -50,7 +50,7 @@ flujo 0,5, el tope 3 y el calentamiento de 30 Bars de la UI web, y marca Bars
 con integridad dudosa.
 El Chart «Trades institucionales» grafica los trades grandes recibidos en Bars
 live (no toma trades del history), con un notional mínimo configurable de
-100 000 por defecto y opciones desde 1 000 hasta 100 000 000. Sus alertas
+50 000 por defecto y opciones desde 1 000 hasta 100 000 000. Sus alertas
 BUY/SELL usan `src/assets/up.wav` y `src/assets/down.aiff`; se pueden silenciar
 desde el propio Chart. Las alertas del feed activo se procesan aunque el Chart
 esté en otra página.
