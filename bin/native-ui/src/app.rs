@@ -11,7 +11,8 @@ use tokio::sync::watch;
 use crate::{
     app_log::{AppLogger, LogLevel, format_elapsed},
     charts::{
-        self, Chart, ChartKind, IndicatorSnapshot, IndicatorWorkerConfig, spawn_indicator_worker,
+        self, Chart, ChartKind, IndicatorSnapshot, IndicatorWorkerConfig,
+        momentum::MomentumAudioController, spawn_indicator_worker,
     },
     market::{
         CalculationWorkerConfig, ChartDataRequest, ChartSnapshot, DEFAULT_HISTORY_LIMIT, FeedKey,
@@ -74,6 +75,7 @@ pub struct ChartApp {
     network: NetworkRuntime,
     egui_ctx: egui::Context,
     logger: AppLogger,
+    momentum_audio: MomentumAudioController,
     logs_open: bool,
     info_bar_visible: bool,
     chart_layout_revision: u64,
@@ -127,6 +129,7 @@ impl ChartApp {
             network,
             egui_ctx: cc.egui_ctx.clone(),
             logger,
+            momentum_audio: MomentumAudioController::default(),
             logs_open: false,
             info_bar_visible: false,
             chart_layout_revision: 0,
@@ -382,6 +385,7 @@ impl ChartApp {
         }
 
         let tab = self.tabs.remove(index);
+        self.momentum_audio.remove_feed(tab.feed_id);
         self.logger.info(
             Some(feed_label(&tab.key)),
             "Tab cerrada; cancelando feed y cálculo",
@@ -504,6 +508,7 @@ impl ChartApp {
         if !remove_chart_from_layout(&mut tab.charts, chart_id) {
             return;
         }
+        self.momentum_audio.remove_chart(feed_id, chart_id);
         tab.active_chart_page = tab
             .active_chart_page
             .min(chart_page_count(tab.charts.len()) - 1);
@@ -1079,6 +1084,7 @@ impl eframe::App for ChartApp {
                     &snapshot,
                     &indicators,
                     &self.logger,
+                    &mut self.momentum_audio,
                     self.chart_layout_revision,
                     chart_area,
                     default_pos,

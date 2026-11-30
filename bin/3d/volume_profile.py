@@ -170,12 +170,20 @@ class Ventana:
                 time.sleep(10)
 
     def series(self):
-        """Series por minuto: minuto, cierre, volumen, precio*volumen y delta."""
+        """Series por minuto, incluyendo la dispersión de precios intraminuto."""
         desde = (ahora_ms() - VENTANA_MS) // MIN_MS
         with self.lock:
-            filas = [(m, self.cierre[m], sum(n.values()),
-                      sum(p * v for p, v in n.items()), self.delta[m])
-                     for m, n in sorted(self.minutos.items()) if m >= desde]
+            filas = []
+            for m, niveles in sorted(self.minutos.items()):
+                if m < desde:
+                    continue
+                vol = sum(niveles.values())
+                pv = sum(p * v for p, v in niveles.items())
+                vwap_minuto = pv / vol
+                varianza_intra = sum(
+                    (p - vwap_minuto) ** 2 * v for p, v in niveles.items())
+                filas.append((m, self.cierre[m], vol, pv, self.delta[m],
+                              varianza_intra))
         return np.array(filas, dtype=float).T if filas else None
 
     def datos(self):
@@ -230,25 +238,38 @@ def tendencia(series, horizonte_h):
     Devuelve None si hay menos de 30 minutos con datos en el horizonte.
     Los pesos y escalas son heurísticos: no están optimizados ni validados.
     """
-    minuto, cierre, vol, pv, delta = series
+    minuto, cierre, vol, pv, delta, varianza_intra = series
     h = minuto > minuto[-1] - horizonte_h * 60
-    minuto, cierre, vol, pv, delta = (x[h] for x in (minuto, cierre, vol, pv, delta))
+    minuto, cierre, vol, pv, delta, varianza_intra = (
+        x[h] for x in (minuto, cierre, vol, pv, delta, varianza_intra))
     n = len(minuto)
     if n < 30 or vol.sum() <= 0:
         return None
 
-    # 1) Cambio según la regresión, en unidades de la volatilidad del periodo
-    retornos = np.diff(np.log(cierre)) / np.sqrt(np.diff(minuto))
-    ruido = retornos.std() * np.sqrt(minuto[-1] - minuto[0])
-    cambio = np.polyfit(minuto, np.log(cierre), 1)[0] * (minuto[-1] - minuto[0])
+    # 1) Cambio según la regresión, en unidades del ruido residual del periodo.
+    log_cierre = np.log(cierre)
+    tiempo = minuto - minuto[0]  # centra el eje para evitar mal condicionamiento
+    dt = np.diff(tiempo)
+    tiempo_centrado = tiempo - tiempo.mean()
+    log_cierre_centrado = log_cierre - log_cierre.mean()
+    pendiente = (np.dot(tiempo_centrado, log_cierre_centrado)
+                 / np.dot(tiempo_centrado, tiempo_centrado))
+    residuos = np.diff(log_cierre) - pendiente * dt
+    ruido_por_raiz_minuto = np.sqrt(np.mean((residuos / np.sqrt(dt)) ** 2))
+    duracion = tiempo[-1]
+    ruido = ruido_por_raiz_minuto * np.sqrt(duracion)
+    cambio = pendiente * duracion
     # 2) y 4) Distancias al VWAP, en desviaciones estándar ponderadas
     vwap = pv.sum() / vol.sum()
-    sigma = np.sqrt(np.average((pv / vol - vwap) ** 2, weights=vol))
+    vwap_minuto = pv / vol
+    varianza = (varianza_intra.sum()
+                + np.sum(vol * (vwap_minuto - vwap) ** 2)) / vol.sum()
+    sigma = np.sqrt(max(float(varianza), 0.0))
     reciente = minuto > minuto[-1] - horizonte_h * 15  # último cuarto
     vwap_reciente = pv[reciente].sum() / vol[reciente].sum()
 
     def escalar(valor, escala):
-        return float(np.tanh(valor / escala)) if escala > 0 else 0.0
+        return float(np.tanh(valor / escala)) if escala > 0 else float(np.sign(valor))
 
     factores = {
         "Pendiente del precio": escalar(cambio, 2 * ruido),
@@ -300,7 +321,7 @@ def panel(series, resultado, horizonte_h):
                       margin=dict(l=140, r=20, t=40, b=30), showlegend=False)
     if series is None:
         return fig
-    minuto, cierre, vol, pv, delta = series
+    minuto, cierre, vol, pv, delta, _ = series
     horas = (minuto.astype("int64") * MIN_MS).astype("datetime64[ms]")
     horas = np.datetime_as_string(horas, unit="m")
     for fila, y, nombre, color in ((1, cierre, "Precio", "white"),

@@ -220,6 +220,7 @@ impl ChartKind {
         snapshot: &ChartSnapshot,
         indicators: &IndicatorSnapshot,
         logger: &AppLogger,
+        momentum_audio: &mut momentum::MomentumAudioController,
         footprint_timeframe_ms: u64,
         timeframe_change: &mut Option<u64>,
     ) {
@@ -227,9 +228,17 @@ impl ChartKind {
             Self::Main => main::show(
                 ui, chart_id, feed_id, feed, timeframe, snapshot, indicators, logger,
             ),
-            Self::Momentum => {
-                momentum::show(ui, chart_id, feed_id, feed, timeframe, snapshot, indicators)
-            }
+            Self::Momentum => momentum::show(
+                ui,
+                chart_id,
+                feed_id,
+                feed,
+                timeframe,
+                snapshot,
+                indicators,
+                momentum_audio,
+                logger,
+            ),
             Self::Adx => adx::show(
                 ui, chart_id, feed_id, feed, timeframe, snapshot, indicators, logger,
             ),
@@ -293,6 +302,7 @@ pub fn show_window(
     snapshot: &ChartSnapshot,
     indicators: &IndicatorSnapshot,
     logger: &AppLogger,
+    momentum_audio: &mut momentum::MomentumAudioController,
     layout_revision: u64,
     chart_area: egui::Rect,
     default_pos: egui::Pos2,
@@ -335,6 +345,7 @@ pub fn show_window(
             snapshot,
             indicators,
             logger,
+            momentum_audio,
             chart.footprint_timeframe_ms,
             timeframe_change,
         );
