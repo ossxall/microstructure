@@ -2,7 +2,7 @@ pulsar_url: pulsar://localhost:6650
 pulsar_namespace: persistent://public/default
 source: binance
 symbol: BTCUSDT
-timeframe: 5m
+timeframe: 30m
 
 questdb_connect: ws::addr=localhost:9000
 questdb_sf_dir: ./data/questdb-sf
