@@ -4,6 +4,7 @@
 Los aggTrades se descargan del endpoint de USDⓈ-M Futures y se guardan en la
 SQLite compartida ticks_<SYMBOL>.db de ../. El precio y el volumen se agrupan
 en velas UTC de 5 minutos para calcular los indicadores.
+El panel inferior muestra OHLCV y sombrea zonas baratas/caras con puntaje ≥3.
 
 Ejes: X = z-score, Y = percentil móvil de 24 h, Z = RSI(14).
 Color: número de condiciones de precio relativamente barato (0-5).
@@ -32,6 +33,7 @@ import numpy as np
 import plotly.graph_objects as go
 import requests
 from dash import Dash, Input, Output, dcc, html
+from plotly.subplots import make_subplots
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from collector_utils import (  # noqa: E402
@@ -62,7 +64,9 @@ RSI_THRESHOLD = 30.0
 RELATIVE_VOLUME_THRESHOLD = 1.5
 LOWER_WICK_THRESHOLD = 0.35
 SELL_SHARE_THRESHOLD = 0.60
-
+SIGNAL_SCORE_THRESHOLD = 3
+CHEAP_ZONE_COLOR = "#26a69a"
+EXPENSIVE_COLOR = "#ef5350"
 LAST_COLOR = "#ff9f43"
 
 
@@ -379,21 +383,37 @@ def calculate_indicators(bars):
 
         wick_range = max(high[index] - low[index], 1e-12)
         lower_wick = (min(bar["open"], bar["close"]) - low[index]) / wick_range
+        upper_wick = (high[index] - max(bar["open"], bar["close"])) / wick_range
         total_aggression = buy[index] + sell[index]
         sell_share = sell[index] / total_aggression if total_aggression else 0.0
+        buy_share = buy[index] / total_aggression if total_aggression else 0.0
         support = float(low[support_start:support_end].min())
+        resistance = float(high[support_start:support_end].max())
         capitulation = (
             relative_volume[index] > RELATIVE_VOLUME_THRESHOLD
             and sell_share > SELL_SHARE_THRESHOLD
             and lower_wick > LOWER_WICK_THRESHOLD
         )
+        buying_exhaustion = (
+            relative_volume[index] > RELATIVE_VOLUME_THRESHOLD
+            and buy_share > SELL_SHARE_THRESHOLD
+            and upper_wick > LOWER_WICK_THRESHOLD
+        )
         near_support = close[index] <= support + atr[index]
+        near_resistance = close[index] >= resistance - atr[index]
         score = (
             int(percentile[index] < PERCENTILE_THRESHOLD)
             + int(zscore[index] < Z_THRESHOLD)
             + int(rsi[index] < RSI_THRESHOLD)
             + int(capitulation)
             + int(near_support)
+        )
+        expensive_score = (
+            int(percentile[index] > 100 - PERCENTILE_THRESHOLD)
+            + int(zscore[index] > -Z_THRESHOLD)
+            + int(rsi[index] > 100 - RSI_THRESHOLD)
+            + int(buying_exhaustion)
+            + int(near_resistance)
         )
         point = dict(bar)
         point.update(
@@ -402,9 +422,13 @@ def calculate_indicators(bars):
             rsi=float(rsi[index]),
             relative_volume=float(relative_volume[index]),
             sell_share=float(sell_share),
+            buy_share=float(buy_share),
             capitulation=bool(capitulation),
+            buying_exhaustion=bool(buying_exhaustion),
             near_support=bool(near_support),
+            near_resistance=bool(near_resistance),
             score=score,
+            expensive_score=expensive_score,
         )
         result.append(point)
     return result
@@ -530,7 +554,10 @@ def create_figure(bars, args, status):
     )
     figure.add_trace(scatter)
 
-    strong = [index for index, point in enumerate(points) if point["score"] >= 3]
+    strong = [
+        index for index, point in enumerate(points)
+        if point["score"] >= SIGNAL_SCORE_THRESHOLD
+    ]
     if strong:
         figure.add_trace(
             go.Scatter3d(
@@ -538,7 +565,7 @@ def create_figure(bars, args, status):
                 y=[y[index] for index in strong],
                 z=[z[index] for index in strong],
                 mode="markers",
-                name=f"Puntaje ≥ 3 ({len(strong)})",
+                name=f"Puntaje ≥ {SIGNAL_SCORE_THRESHOLD} ({len(strong)})",
                 marker=dict(
                     size=[sizes[index] + 5 for index in strong],
                     symbol="circle-open",
@@ -594,6 +621,144 @@ def create_figure(bars, args, status):
     return figure
 
 
+def _zone_ranges(bars, points):
+    """Agrupa velas consecutivas con señales baratas/caras confirmadas."""
+    by_time = {point["time"]: point for point in points}
+    ranges = []
+    active_kind = None
+    active_start = None
+    active_end = None
+
+    def finish():
+        if active_kind is not None:
+            ranges.append((active_kind, active_start, active_end))
+
+    for bar in bars:
+        point = by_time.get(bar["time"])
+        kind = None
+        if point:
+            cheap_score = point["score"]
+            expensive_score = point["expensive_score"]
+            if (
+                cheap_score >= SIGNAL_SCORE_THRESHOLD
+                and cheap_score >= expensive_score
+            ):
+                kind = "cheap"
+            elif expensive_score >= SIGNAL_SCORE_THRESHOLD:
+                kind = "expensive"
+
+        start = bar["time"]
+        end = start + BAR_MS
+        if kind != active_kind or (active_end is not None and start != active_end):
+            finish()
+            active_kind = kind
+            active_start = start if kind else None
+            active_end = end if kind else None
+        elif kind is not None:
+            active_end = end
+    finish()
+    return ranges
+
+
+def create_ohlcv_figure(bars, args, status):
+    """Renderiza velas de 5m y bandas temporales de precio barato/caro."""
+    figure = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.035,
+        row_heights=[0.72, 0.28],
+        subplot_titles=("OHLC · 5 minutos", "Volumen (BTC)"),
+    )
+    figure.update_layout(
+        template="plotly_dark",
+        uirevision="cheap-ohlcv",
+        height=680,
+        margin=dict(l=65, r=25, t=80, b=35),
+        hovermode="x unified",
+        legend=dict(orientation="h", x=0.01, y=1.08),
+        title=f"{args.symbol} · OHLCV 5m · zonas baratas/caras · {status}",
+    )
+    figure.update_yaxes(title_text="Precio (USDT)", row=1, col=1)
+    figure.update_yaxes(title_text="Volumen (BTC)", rangemode="tozero", row=2, col=1)
+    figure.update_xaxes(title_text="Hora (UTC)", row=2, col=1)
+    if not bars:
+        return figure
+
+    points = calculate_indicators(bars)
+    for kind, start_ms, end_ms in _zone_ranges(bars, points):
+        color = CHEAP_ZONE_COLOR if kind == "cheap" else EXPENSIVE_COLOR
+        start = datetime.fromtimestamp(start_ms / 1000, timezone.utc)
+        end = datetime.fromtimestamp(end_ms / 1000, timezone.utc)
+        for row in (1, 2):
+            figure.add_vrect(
+                x0=start,
+                x1=end,
+                fillcolor=color,
+                opacity=0.14,
+                line_width=0,
+                layer="below",
+                row=row,
+                col=1,
+            )
+
+    times = [
+        datetime.fromtimestamp(bar["time"] / 1000, timezone.utc)
+        for bar in bars
+    ]
+    up = [bar["close"] >= bar["open"] for bar in bars]
+    volume_colors = [
+        CHEAP_ZONE_COLOR if rising else EXPENSIVE_COLOR for rising in up
+    ]
+    figure.add_trace(
+        go.Candlestick(
+            x=times,
+            open=[bar["open"] for bar in bars],
+            high=[bar["high"] for bar in bars],
+            low=[bar["low"] for bar in bars],
+            close=[bar["close"] for bar in bars],
+            name="BTCUSDT",
+            increasing=dict(line=dict(color=CHEAP_ZONE_COLOR), fillcolor=CHEAP_ZONE_COLOR),
+            decreasing=dict(line=dict(color=EXPENSIVE_COLOR), fillcolor=EXPENSIVE_COLOR),
+            showlegend=False,
+        ),
+        row=1,
+        col=1,
+    )
+    figure.add_trace(
+        go.Bar(
+            x=times,
+            y=[bar["volume"] for bar in bars],
+            name="Volumen",
+            marker_color=volume_colors,
+            hovertemplate=(
+                "%{x|%Y-%m-%d %H:%M} UTC"
+                "<br>Volumen %{y:.3f} BTC<extra></extra>"
+            ),
+        ),
+        row=2,
+        col=1,
+    )
+    for label, color in (
+        (f"Zona barata (puntaje ≥{SIGNAL_SCORE_THRESHOLD})", CHEAP_ZONE_COLOR),
+        (f"Zona cara (puntaje ≥{SIGNAL_SCORE_THRESHOLD})", EXPENSIVE_COLOR),
+    ):
+        figure.add_trace(
+            go.Scatter(
+                x=[None],
+                y=[None],
+                mode="markers",
+                name=label,
+                marker=dict(symbol="square", size=10, color=color),
+                hoverinfo="skip",
+            ),
+            row=1,
+            col=1,
+        )
+    figure.update_xaxes(rangeslider_visible=False, row=1, col=1)
+    return figure
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Dashboard 3D de precio barato con aggTrades USDⓈ-M"
@@ -626,6 +791,10 @@ def main():
                 id="cheap-chart",
                 config={"displaylogo": False, "responsive": True},
             ),
+            dcc.Graph(
+                id="cheap-ohlcv",
+                config={"displaylogo": False, "responsive": True},
+            ),
             html.Div(
                 "Heurística retrospectiva basada en operaciones ejecutadas; "
                 "no representa profundidad del libro ni predice el precio.",
@@ -636,14 +805,21 @@ def main():
         style={"backgroundColor": "#111", "minHeight": "100vh"},
     )
 
-    @app.callback(Output("cheap-chart", "figure"), Input("clock", "n_intervals"))
+    @app.callback(
+        Output("cheap-chart", "figure"),
+        Output("cheap-ohlcv", "figure"),
+        Input("clock", "n_intervals"),
+    )
     def update(_):
         end_ms = now_ms()
         bars = collector.snapshot(end_ms - HISTORY_MS)
         status = collector.status()
         if collector.loading and bars:
             status += f" · {len(bars)} velas recuperadas"
-        return create_figure(bars, args, status)
+        return (
+            create_figure(bars, args, status),
+            create_ohlcv_figure(bars, args, status),
+        )
 
     app.run(port=args.port, debug=False)
 

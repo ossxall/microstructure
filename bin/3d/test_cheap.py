@@ -10,6 +10,7 @@ from cheap.cheap import (
     TickCollector,
     calculate_indicators,
     create_figure,
+    create_ohlcv_figure,
     load_bars,
     now_ms,
 )
@@ -96,6 +97,35 @@ class CheapChartTests(unittest.TestCase):
         self.assertGreater(points[-1]["relative_volume"], 1.5)
         self.assertGreaterEqual(points[-1]["score"], 3)
 
+    def test_expensive_score_mirrors_cheap_conditions(self):
+        bars = []
+        for index in range(330):
+            close = 40_000.0 + index
+            volume = 100.0 if index == 329 else 10.0
+            bars.append(
+                {
+                    "time": index * BAR_MS,
+                    "open": close - 1.0,
+                    "high": close + 2.0,
+                    "low": close - 2.0,
+                    "close": close,
+                    "volume": volume,
+                    "buy": volume,
+                    "sell": 0.0,
+                }
+            )
+
+        point = calculate_indicators(bars)[-1]
+        figure = create_ohlcv_figure(
+            bars, SimpleNamespace(symbol="BTCUSDT"), "prueba"
+        )
+
+        self.assertGreaterEqual(point["expensive_score"], 3)
+        self.assertGreater(point["expensive_score"], point["score"])
+        self.assertTrue(
+            any(shape.fillcolor == "#ef5350" for shape in figure.layout.shapes)
+        )
+
     def test_figure_has_3d_scatter_and_cheap_zone(self):
         bars = []
         for index in range(330):
@@ -119,6 +149,34 @@ class CheapChartTests(unittest.TestCase):
         self.assertEqual(figure.data[0].type, "mesh3d")
         self.assertTrue(any(trace.type == "scatter3d" for trace in figure.data))
         self.assertIn("aggTrades USDⓈ-M", figure.layout.title.text)
+        figure.to_json()
+
+    def test_ohlcv_chart_has_volume_and_shaded_cheap_period(self):
+        bars = []
+        for index in range(330):
+            close = 40_000.0 - index
+            bars.append(
+                {
+                    "time": index * BAR_MS,
+                    "open": close + 1.0,
+                    "high": close + 2.0,
+                    "low": close - 2.0,
+                    "close": close,
+                    "volume": 10.0,
+                    "buy": 0.0,
+                    "sell": 10.0,
+                }
+            )
+        figure = create_ohlcv_figure(
+            bars, SimpleNamespace(symbol="BTCUSDT"), "prueba"
+        )
+
+        self.assertTrue(any(trace.type == "candlestick" for trace in figure.data))
+        self.assertTrue(any(trace.type == "bar" for trace in figure.data))
+        self.assertTrue(
+            any(shape.fillcolor == "#26a69a" for shape in figure.layout.shapes)
+        )
+        self.assertIn("zonas baratas/caras", figure.layout.title.text)
         figure.to_json()
 
 
