@@ -56,7 +56,6 @@ pub struct BidAskFlowData {
 pub enum BidAskFlowPatternKind {
     Bullish,
     Bearish,
-    Informational,
 }
 
 #[derive(Clone, Debug, PartialEq)]

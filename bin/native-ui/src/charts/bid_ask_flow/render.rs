@@ -452,7 +452,6 @@ fn draw_pattern(
     let (label, shape, color) = match pattern.kind {
         BidAskFlowPatternKind::Bullish => ("alcista", MarkerShape::Up, LIME),
         BidAskFlowPatternKind::Bearish => ("bajista", MarkerShape::Down, RED),
-        BidAskFlowPatternKind::Informational => ("informativo", MarkerShape::Diamond, GRID),
     };
     let name = format!("Patrón {label}\n{}", pattern.names.join(", "));
 

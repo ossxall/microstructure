@@ -14,6 +14,16 @@ use ta_lib::{
 
 use super::OSCILLATOR_LOOKBACK_BARS;
 
+const IMPORTANT_PATTERN_NAMES: [&str; 7] = [
+    "CDLENGULFING",
+    "CDLMORNINGSTAR",
+    "CDLEVENINGSTAR",
+    "CDL3WHITESOLDIERS",
+    "CDL3BLACKCROWS",
+    "CDLPIERCING",
+    "CDLDARKCLOUDCOVER",
+];
+
 pub(super) fn calculate(bars: &[BarSnapshot]) -> BidAskFlowData {
     calculate_attributes(bars.iter().map(|bar| (bar.timestamp_ms, bar.attributes())))
 }
@@ -62,6 +72,10 @@ fn calculate_oscillator(candles: &[BidAskFlowCandle]) -> Vec<BidAskFlowOscillato
         .collect()
 }
 
+fn is_important_pattern(name: &str) -> bool {
+    IMPORTANT_PATTERN_NAMES.contains(&name)
+}
+
 fn detect_patterns(candles: &[BidAskFlowCandle]) -> Vec<BidAskFlowPattern> {
     if candles.is_empty() {
         return Vec::new();
@@ -76,14 +90,20 @@ fn detect_patterns(candles: &[BidAskFlowCandle]) -> Vec<BidAskFlowPattern> {
         .collect::<Vec<_>>();
     let core = Core::new();
     let mut matches = (0..candles.len())
-        .map(|_| std::array::from_fn::<_, 3, _>(|_| Vec::new()))
-        .collect::<Vec<[Vec<&'static str>; 3]>>();
+        .map(|_| std::array::from_fn::<_, 2, _>(|_| Vec::new()))
+        .collect::<Vec<[Vec<&'static str>; 2]>>();
 
     for function in abstract_api::funcs_in_group(Group::PatternRecognition) {
+        if !is_important_pattern(function.name) {
+            continue;
+        }
         let Some(output_info) = function.outputs.first() else {
             continue;
         };
         let flags = output_info.flags;
+        if !flags.contains(OutputFlags::PATTERN_BULL_BEAR) {
+            continue;
+        }
         let mut output = vec![0_i32; candles.len()];
         let call_result = {
             let mut call = function.id.new_call(&core);
@@ -114,13 +134,7 @@ fn detect_patterns(candles: &[BidAskFlowCandle]) -> Vec<BidAskFlowPattern> {
             }
 
             let index = range.beg_idx + offset;
-            let kind_index = if flags.contains(OutputFlags::PATTERN_BULL_BEAR) {
-                if value > 0 { 0 } else { 1 }
-            } else {
-                // Boolean patterns indicate presence, while color patterns use
-                // their sign for candle color rather than market direction.
-                2
-            };
+            let kind_index = if value > 0 { 0 } else { 1 };
             matches[index][kind_index].push(function.name);
         }
     }
@@ -141,9 +155,8 @@ fn detect_patterns(candles: &[BidAskFlowCandle]) -> Vec<BidAskFlowPattern> {
     };
 
     let mut patterns = Vec::new();
-    for (index, [bullish, bearish, informational]) in matches.into_iter().enumerate() {
+    for (index, [bullish, bearish]) in matches.into_iter().enumerate() {
         let candle = candles[index];
-        let has_bearish = !bearish.is_empty();
         if !bullish.is_empty() {
             patterns.push(BidAskFlowPattern {
                 time: candle.time,
@@ -158,14 +171,6 @@ fn detect_patterns(candles: &[BidAskFlowCandle]) -> Vec<BidAskFlowPattern> {
                 y: candle.high + spacing,
                 kind: BidAskFlowPatternKind::Bearish,
                 names: bearish.into(),
-            });
-        }
-        if !informational.is_empty() {
-            patterns.push(BidAskFlowPattern {
-                time: candle.time,
-                y: candle.high + spacing * if has_bearish { 2.0 } else { 1.0 },
-                kind: BidAskFlowPatternKind::Informational,
-                names: informational.into(),
             });
         }
     }
@@ -284,9 +289,11 @@ fn finite_or_infinity(value: f64) -> f64 {
 mod tests {
     use serde_json::json;
 
-    use crate::charts::{BidAskFlowCandle, BidAskFlowPatternKind};
+    use crate::charts::BidAskFlowCandle;
 
-    use super::{calculate_attributes, calculate_oscillator, detect_patterns};
+    use super::{
+        calculate_attributes, calculate_oscillator, detect_patterns, is_important_pattern,
+    };
 
     #[test]
     fn cumulative_candles_scale_and_order_raw_ticks_without_reading_prices() {
@@ -426,7 +433,31 @@ mod tests {
     }
 
     #[test]
-    fn all_talib_candlestick_recognizers_run_on_bid_ask_flow_candles() {
+    fn only_selected_directional_reversal_patterns_are_enabled() {
+        for name in [
+            "CDLENGULFING",
+            "CDLMORNINGSTAR",
+            "CDLEVENINGSTAR",
+            "CDL3WHITESOLDIERS",
+            "CDL3BLACKCROWS",
+            "CDLPIERCING",
+            "CDLDARKCLOUDCOVER",
+        ] {
+            assert!(is_important_pattern(name));
+        }
+        for name in [
+            "CDLDOJI",
+            "CDLHARAMI",
+            "CDLHAMMER",
+            "CDLSHOOTINGSTAR",
+            "CDLSPINNINGTOP",
+        ] {
+            assert!(!is_important_pattern(name));
+        }
+    }
+
+    #[test]
+    fn flat_flow_candles_do_not_emit_selected_reversal_patterns() {
         let candles = (0..32)
             .map(|index| BidAskFlowCandle {
                 time: index as f64,
@@ -441,10 +472,7 @@ mod tests {
 
         let patterns = detect_patterns(&candles);
 
-        assert!(patterns.iter().any(|pattern| {
-            pattern.kind == BidAskFlowPatternKind::Informational
-                && pattern.names.contains(&"CDLDOJI")
-        }));
+        assert!(patterns.is_empty());
         assert!(patterns.iter().all(|pattern| {
             pattern.time.is_finite() && pattern.y.is_finite() && !pattern.names.is_empty()
         }));

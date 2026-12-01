@@ -52,6 +52,9 @@ El Chart «Flujo Bid/Ask» permite alternar sus velas acumuladas con un oscilado
 0–100: calcula `100 × Ask / (Ask + Bid)` sobre las últimas 14 Bars. El 50 marca
 equilibrio; 20 y 80 destacan predominio Bid y Ask. Mide participación del flujo
 agresor, no sobrecompra/sobreventa ni probabilidad de reversión.
+Sus marcas TA-Lib se limitan a envolvente, estrellas de mañana/tarde, tres
+soldados/cuervos, piercing y dark cloud cover; se omiten señales menos
+direccionales para reducir el ruido visual.
 El Chart «Trades institucionales» grafica los trades grandes recibidos en Bars
 live (no toma trades del history), con un notional mínimo configurable de
 50 000 por defecto y opciones desde 1 000 hasta 100 000 000. Sus alertas
