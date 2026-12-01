@@ -122,9 +122,9 @@ class CheapChartTests(unittest.TestCase):
 
         self.assertGreaterEqual(point["expensive_score"], 3)
         self.assertGreater(point["expensive_score"], point["score"])
-        self.assertTrue(
-            any(shape.fillcolor == "#ef5350" for shape in figure.layout.shapes)
-        )
+        heatmap = next(trace for trace in figure.data if trace.type == "heatmap")
+        heat_values = [value for row in heatmap.z for value in row if value is not None]
+        self.assertLess(min(heat_values), 0)
 
     def test_figure_has_3d_scatter_and_cheap_zone(self):
         bars = []
@@ -151,7 +151,7 @@ class CheapChartTests(unittest.TestCase):
         self.assertIn("aggTrades USDⓈ-M", figure.layout.title.text)
         figure.to_json()
 
-    def test_ohlcv_chart_has_volume_and_shaded_cheap_period(self):
+    def test_ohlcv_chart_has_volume_and_cheap_background_heatmap(self):
         bars = []
         for index in range(330):
             close = 40_000.0 - index
@@ -171,12 +171,13 @@ class CheapChartTests(unittest.TestCase):
             bars, SimpleNamespace(symbol="BTCUSDT"), "prueba"
         )
 
+        heatmap = next(trace for trace in figure.data if trace.type == "heatmap")
+        heat_values = [value for row in heatmap.z for value in row if value is not None]
+        self.assertGreater(max(heat_values), 0)
+        self.assertEqual(heatmap.colorbar.ticktext, ("Cara", "Neutral", "Barata"))
         self.assertTrue(any(trace.type == "candlestick" for trace in figure.data))
         self.assertTrue(any(trace.type == "bar" for trace in figure.data))
-        self.assertTrue(
-            any(shape.fillcolor == "#26a69a" for shape in figure.layout.shapes)
-        )
-        self.assertIn("zonas baratas/caras", figure.layout.title.text)
+        self.assertIn("fondo 3D", figure.layout.title.text)
         figure.to_json()
 
 

@@ -4,7 +4,7 @@
 Los aggTrades se descargan del endpoint de USDⓈ-M Futures y se guardan en la
 SQLite compartida ticks_<SYMBOL>.db de ../. El precio y el volumen se agrupan
 en velas UTC de 5 minutos para calcular los indicadores.
-El panel inferior muestra OHLCV y sombrea zonas baratas/caras con puntaje ≥3.
+El panel OHLCV usa de fondo un heatmap con el puntaje barato menos el caro.
 
 Ejes: X = z-score, Y = percentil móvil de 24 h, Z = RSI(14).
 Color: número de condiciones de precio relativamente barato (0-5).
@@ -621,47 +621,8 @@ def create_figure(bars, args, status):
     return figure
 
 
-def _zone_ranges(bars, points):
-    """Agrupa velas consecutivas con señales baratas/caras confirmadas."""
-    by_time = {point["time"]: point for point in points}
-    ranges = []
-    active_kind = None
-    active_start = None
-    active_end = None
-
-    def finish():
-        if active_kind is not None:
-            ranges.append((active_kind, active_start, active_end))
-
-    for bar in bars:
-        point = by_time.get(bar["time"])
-        kind = None
-        if point:
-            cheap_score = point["score"]
-            expensive_score = point["expensive_score"]
-            if (
-                cheap_score >= SIGNAL_SCORE_THRESHOLD
-                and cheap_score >= expensive_score
-            ):
-                kind = "cheap"
-            elif expensive_score >= SIGNAL_SCORE_THRESHOLD:
-                kind = "expensive"
-
-        start = bar["time"]
-        end = start + BAR_MS
-        if kind != active_kind or (active_end is not None and start != active_end):
-            finish()
-            active_kind = kind
-            active_start = start if kind else None
-            active_end = end if kind else None
-        elif kind is not None:
-            active_end = end
-    finish()
-    return ranges
-
-
 def create_ohlcv_figure(bars, args, status):
-    """Renderiza velas de 5m y bandas temporales de precio barato/caro."""
+    """Renderiza OHLCV de 5m con heatmap de las señales del gráfico 3D."""
     figure = make_subplots(
         rows=2,
         cols=1,
@@ -677,7 +638,9 @@ def create_ohlcv_figure(bars, args, status):
         margin=dict(l=65, r=25, t=80, b=35),
         hovermode="x unified",
         legend=dict(orientation="h", x=0.01, y=1.08),
-        title=f"{args.symbol} · OHLCV 5m · zonas baratas/caras · {status}",
+        title=(
+            f"{args.symbol} · OHLCV 5m · fondo 3D: cara ← → barata · {status}"
+        ),
     )
     figure.update_yaxes(title_text="Precio (USDT)", row=1, col=1)
     figure.update_yaxes(title_text="Volumen (BTC)", rangemode="tozero", row=2, col=1)
@@ -685,27 +648,63 @@ def create_ohlcv_figure(bars, args, status):
     if not bars:
         return figure
 
-    points = calculate_indicators(bars)
-    for kind, start_ms, end_ms in _zone_ranges(bars, points):
-        color = CHEAP_ZONE_COLOR if kind == "cheap" else EXPENSIVE_COLOR
-        start = datetime.fromtimestamp(start_ms / 1000, timezone.utc)
-        end = datetime.fromtimestamp(end_ms / 1000, timezone.utc)
-        for row in (1, 2):
-            figure.add_vrect(
-                x0=start,
-                x1=end,
-                fillcolor=color,
-                opacity=0.14,
-                line_width=0,
-                layer="below",
-                row=row,
-                col=1,
-            )
-
     times = [
         datetime.fromtimestamp(bar["time"] / 1000, timezone.utc)
         for bar in bars
     ]
+    points = calculate_indicators(bars)
+    points_by_time = {point["time"]: point for point in points}
+    signed_scores = [
+        (
+            points_by_time[bar["time"]]["score"]
+            - points_by_time[bar["time"]]["expensive_score"]
+            if bar["time"] in points_by_time
+            else None
+        )
+        for bar in bars
+    ]
+    price_low = min(bar["low"] for bar in bars)
+    price_high = max(bar["high"] for bar in bars)
+    if price_high <= price_low:
+        padding = max(abs(price_high) * 1e-5, 1e-6)
+    else:
+        padding = (price_high - price_low) * 0.02
+    price_range = [price_low - padding, price_high + padding]
+    price_levels = np.linspace(price_range[0], price_range[1], 40)
+    heatmap_values = [signed_scores for _ in price_levels]
+    figure.add_trace(
+        go.Heatmap(
+            x=times,
+            y=price_levels,
+            z=heatmap_values,
+            zmin=-5,
+            zmax=5,
+            colorscale=[
+                [0.0, "rgba(239,83,80,0.82)"],
+                [0.25, "rgba(127,50,59,0.58)"],
+                [0.5, "rgba(17,24,39,0.0)"],
+                [0.75, "rgba(30,112,101,0.58)"],
+                [1.0, "rgba(38,166,154,0.82)"],
+            ],
+            opacity=0.62,
+            showscale=True,
+            colorbar=dict(
+                title="Señal 3D",
+                tickmode="array",
+                tickvals=[-5, 0, 5],
+                ticktext=["Cara", "Neutral", "Barata"],
+            ),
+            hoverinfo="skip",
+            name="Heatmap de señales 3D",
+            xgap=0,
+            ygap=0,
+            zsmooth=False,
+        ),
+        row=1,
+        col=1,
+    )
+    figure.update_yaxes(range=price_range, row=1, col=1)
+
     up = [bar["close"] >= bar["open"] for bar in bars]
     volume_colors = [
         CHEAP_ZONE_COLOR if rising else EXPENSIVE_COLOR for rising in up
@@ -739,22 +738,6 @@ def create_ohlcv_figure(bars, args, status):
         row=2,
         col=1,
     )
-    for label, color in (
-        (f"Zona barata (puntaje ≥{SIGNAL_SCORE_THRESHOLD})", CHEAP_ZONE_COLOR),
-        (f"Zona cara (puntaje ≥{SIGNAL_SCORE_THRESHOLD})", EXPENSIVE_COLOR),
-    ):
-        figure.add_trace(
-            go.Scatter(
-                x=[None],
-                y=[None],
-                mode="markers",
-                name=label,
-                marker=dict(symbol="square", size=10, color=color),
-                hoverinfo="skip",
-            ),
-            row=1,
-            col=1,
-        )
     figure.update_xaxes(rangeslider_visible=False, row=1, col=1)
     return figure
 
