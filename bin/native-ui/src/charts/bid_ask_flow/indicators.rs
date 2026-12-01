@@ -2,8 +2,8 @@ use serde_json::Value;
 
 use crate::{
     charts::{
-        BidAskFlowCandle, BidAskFlowData, BidAskFlowOscillatorPoint, BidAskFlowPattern,
-        BidAskFlowPatternKind,
+        BidAskDeltaData, BidAskDeltaPoint, BidAskFlowCandle, BidAskFlowData,
+        BidAskFlowOscillatorPoint, BidAskFlowPattern, BidAskFlowPatternKind,
     },
     market::BarSnapshot,
 };
@@ -26,6 +26,32 @@ const IMPORTANT_PATTERN_NAMES: [&str; 7] = [
 
 pub(super) fn calculate(bars: &[BarSnapshot]) -> BidAskFlowData {
     calculate_attributes(bars.iter().map(|bar| (bar.timestamp_ms, bar.attributes())))
+}
+
+pub(super) fn calculate_delta(bars: &[BarSnapshot]) -> BidAskDeltaData {
+    calculate_delta_attributes(bars.iter().map(|bar| (bar.timestamp_ms, bar.attributes())))
+}
+
+fn calculate_delta_attributes<'a>(
+    bars: impl IntoIterator<Item = (u64, &'a Value)>,
+) -> BidAskDeltaData {
+    let mut previous_close = 0.0;
+    let points = bars
+        .into_iter()
+        .filter_map(|(timestamp_ms, attributes)| {
+            let candle = build_candle(timestamp_ms, attributes, previous_close)?;
+            previous_close = candle.close;
+            Some(BidAskDeltaPoint {
+                time: candle.time,
+                ask_qty: candle.ask_qty,
+                bid_qty: candle.bid_qty,
+                delta: candle.ask_qty - candle.bid_qty,
+            })
+        })
+        .collect::<Vec<_>>();
+    BidAskDeltaData {
+        points: points.into(),
+    }
 }
 
 fn calculate_attributes<'a>(bars: impl IntoIterator<Item = (u64, &'a Value)>) -> BidAskFlowData {
@@ -292,8 +318,38 @@ mod tests {
     use crate::charts::BidAskFlowCandle;
 
     use super::{
-        calculate_attributes, calculate_oscillator, detect_patterns, is_important_pattern,
+        calculate_attributes, calculate_delta_attributes, calculate_oscillator, detect_patterns,
+        is_important_pattern,
     };
+
+    #[test]
+    fn delta_is_ask_minus_bid_for_each_bar() {
+        let first = json!({
+            "header": {"quantity_scale": "2"},
+            "raw_ticks": [
+                {"time": "2", "qty": "300", "is_buyer_maker": 1},
+                {"time": "1", "qty": "500", "is_buyer_maker": "0"}
+            ]
+        });
+        let second = json!({
+            "header": {"quantity_scale": 2},
+            "raw_ticks": [
+                {"time": 3, "qty": 100, "is_buyer_maker": 1}
+            ]
+        });
+
+        let result = calculate_delta_attributes([(60_000, &first), (120_000, &second)]);
+
+        assert_eq!(result.points.len(), 2);
+        assert_eq!(result.points[0].time, 60.0);
+        assert_eq!(result.points[0].ask_qty, 5.0);
+        assert_eq!(result.points[0].bid_qty, 3.0);
+        assert_eq!(result.points[0].delta, 2.0);
+        assert_eq!(result.points[1].time, 120.0);
+        assert_eq!(result.points[1].ask_qty, 0.0);
+        assert_eq!(result.points[1].bid_qty, 1.0);
+        assert_eq!(result.points[1].delta, -1.0);
+    }
 
     #[test]
     fn cumulative_candles_scale_and_order_raw_ticks_without_reading_prices() {

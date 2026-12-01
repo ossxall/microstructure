@@ -191,6 +191,7 @@ mod tests {
             Chart::new(4, ChartKind::BidAskFlow),
             Chart::new_for_source(5, ChartKind::Footprint, "1m"),
             Chart::new(6, ChartKind::InstitutionalTrades),
+            Chart::new(7, ChartKind::Delta),
         ]));
         let (signal_tx, signal_rx) = mpsc::sync_channel(1);
         let (indicator_tx, indicator_rx) = watch::channel(Arc::new(IndicatorSnapshot::default()));
@@ -232,6 +233,10 @@ mod tests {
         assert!(matches!(
             result.charts.get(&ChartKind::BidAskFlow),
             Some(ChartIndicatorData::BidAskFlow(_))
+        ));
+        assert!(matches!(
+            result.charts.get(&ChartKind::Delta),
+            Some(ChartIndicatorData::Delta(_))
         ));
         assert!(matches!(
             result.charts.get(&ChartKind::InstitutionalTrades),

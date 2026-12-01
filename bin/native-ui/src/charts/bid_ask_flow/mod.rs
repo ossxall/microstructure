@@ -2,7 +2,7 @@ mod indicators;
 mod render;
 
 use crate::{
-    charts::BidAskFlowData,
+    charts::{BidAskDeltaData, BidAskFlowData},
     market::{BarFields, ChartDataRequest, ChartSnapshot},
 };
 
@@ -14,6 +14,10 @@ pub(super) use render::show;
 
 pub(super) fn calculate_indicators(snapshot: &ChartSnapshot) -> BidAskFlowData {
     indicators::calculate(&snapshot.full_bars)
+}
+
+pub(super) fn calculate_delta_indicators(snapshot: &ChartSnapshot) -> BidAskDeltaData {
+    indicators::calculate_delta(&snapshot.full_bars)
 }
 
 pub(super) fn data_request(history_limit: u64) -> ChartDataRequest {

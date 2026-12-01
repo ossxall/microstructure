@@ -1,5 +1,6 @@
 pub mod adx;
 pub mod bid_ask_flow;
+pub mod delta;
 pub mod footprint;
 mod indicator_worker;
 pub mod institutional;
@@ -43,6 +44,19 @@ pub struct BidAskFlowCandle {
 pub struct BidAskFlowOscillatorPoint {
     pub time: f64,
     pub value: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BidAskDeltaPoint {
+    pub time: f64,
+    pub ask_qty: f64,
+    pub bid_qty: f64,
+    pub delta: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BidAskDeltaData {
+    pub points: Arc<[BidAskDeltaPoint]>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -121,6 +135,7 @@ pub enum ChartIndicatorData {
     Momentum(MomentumIndicatorData),
     Adx(AdxIndicatorData),
     BidAskFlow(BidAskFlowData),
+    Delta(BidAskDeltaData),
     InstitutionalTrades(InstitutionalTradesData),
 }
 
@@ -139,16 +154,18 @@ pub enum ChartKind {
     Momentum,
     Adx,
     BidAskFlow,
+    Delta,
     Footprint,
     InstitutionalTrades,
 }
 
 impl ChartKind {
     /// The chart catalog is shared by every feed tab.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Main,
         Self::Momentum,
         Self::BidAskFlow,
+        Self::Delta,
         Self::Footprint,
         Self::Adx,
         Self::InstitutionalTrades,
@@ -159,8 +176,8 @@ impl ChartKind {
         Self::Main,
         Self::Momentum,
         Self::BidAskFlow,
-        Self::Footprint,
         Self::Adx,
+        Self::Footprint,
         Self::InstitutionalTrades,
     ];
 
@@ -170,6 +187,7 @@ impl ChartKind {
             Self::Momentum => momentum::TITLE,
             Self::Adx => adx::TITLE,
             Self::BidAskFlow => bid_ask_flow::TITLE,
+            Self::Delta => delta::TITLE,
             Self::Footprint => footprint::TITLE,
             Self::InstitutionalTrades => institutional::TITLE,
         }
@@ -181,6 +199,7 @@ impl ChartKind {
             Self::Momentum => momentum::MENU_LABEL,
             Self::Adx => adx::MENU_LABEL,
             Self::BidAskFlow => bid_ask_flow::MENU_LABEL,
+            Self::Delta => delta::MENU_LABEL,
             Self::Footprint => footprint::MENU_LABEL,
             Self::InstitutionalTrades => institutional::MENU_LABEL,
         }
@@ -192,6 +211,7 @@ impl ChartKind {
             Self::Momentum => momentum::data_request(history_limit),
             Self::Adx => adx::data_request(history_limit),
             Self::BidAskFlow => bid_ask_flow::data_request(history_limit),
+            Self::Delta => delta::data_request(history_limit),
             Self::Footprint => ChartDataRequest {
                 history_limit: history_limit.max(1),
                 live: true,
@@ -222,6 +242,9 @@ impl ChartKind {
             Self::BidAskFlow => Some(ChartIndicatorData::BidAskFlow(
                 bid_ask_flow::calculate_indicators(snapshot),
             )),
+            Self::Delta => Some(ChartIndicatorData::Delta(delta::calculate_indicators(
+                snapshot,
+            ))),
             Self::Footprint => None,
             Self::InstitutionalTrades => Some(institutional::calculate_indicators(snapshot)),
         }
@@ -254,6 +277,7 @@ impl ChartKind {
             Self::BidAskFlow => bid_ask_flow::show(
                 ui, chart_id, feed_id, feed, timeframe, snapshot, indicators, logger,
             ),
+            Self::Delta => delta::show(ui, chart_id, feed_id, timeframe, snapshot, indicators),
             Self::Footprint => footprint::show(
                 ui,
                 chart_id,
@@ -379,22 +403,38 @@ mod tests {
     use crate::market::BarFields;
 
     #[test]
-    fn adx_and_institutional_trades_are_on_the_second_default_chart_page() {
+    fn adx_is_on_the_first_default_chart_page_and_footprint_on_the_second() {
         assert_eq!(
             ChartKind::DEFAULT,
             [
                 ChartKind::Main,
                 ChartKind::Momentum,
                 ChartKind::BidAskFlow,
-                ChartKind::Footprint,
                 ChartKind::Adx,
+                ChartKind::Footprint,
                 ChartKind::InstitutionalTrades,
             ]
         );
         assert_eq!(
-            &ChartKind::DEFAULT[4..],
-            &[ChartKind::Adx, ChartKind::InstitutionalTrades]
+            &ChartKind::DEFAULT[..4],
+            &[
+                ChartKind::Main,
+                ChartKind::Momentum,
+                ChartKind::BidAskFlow,
+                ChartKind::Adx,
+            ]
         );
+        assert_eq!(
+            &ChartKind::DEFAULT[4..],
+            &[ChartKind::Footprint, ChartKind::InstitutionalTrades]
+        );
+    }
+
+    #[test]
+    fn delta_is_available_to_add_without_expanding_the_default_layout() {
+        assert!(ChartKind::ALL.contains(&ChartKind::Delta));
+        assert!(!ChartKind::DEFAULT.contains(&ChartKind::Delta));
+        assert_eq!(ChartKind::ALL.len(), 7);
     }
 
     #[test]
@@ -435,6 +475,15 @@ mod tests {
     #[test]
     fn bid_ask_flow_chart_requests_raw_ticks() {
         let request = ChartKind::BidAskFlow.data_request(10);
+
+        assert_eq!(request.history_limit, 10);
+        assert!(request.live);
+        assert!(request.fields.raw_ticks);
+    }
+
+    #[test]
+    fn delta_chart_requests_raw_ticks() {
+        let request = ChartKind::Delta.data_request(10);
 
         assert_eq!(request.history_limit, 10);
         assert!(request.live);
