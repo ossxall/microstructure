@@ -1,13 +1,18 @@
 use serde_json::Value;
 
 use crate::{
-    charts::{BidAskFlowCandle, BidAskFlowData, BidAskFlowPattern, BidAskFlowPatternKind},
+    charts::{
+        BidAskFlowCandle, BidAskFlowData, BidAskFlowOscillatorPoint, BidAskFlowPattern,
+        BidAskFlowPatternKind,
+    },
     market::BarSnapshot,
 };
 use ta_lib::{
     Core,
     abstract_api::{self, Group, OutputFlags},
 };
+
+use super::OSCILLATOR_LOOKBACK_BARS;
 
 pub(super) fn calculate(bars: &[BarSnapshot]) -> BidAskFlowData {
     calculate_attributes(bars.iter().map(|bar| (bar.timestamp_ms, bar.attributes())))
@@ -26,10 +31,35 @@ fn calculate_attributes<'a>(bars: impl IntoIterator<Item = (u64, &'a Value)>) ->
     }
 
     let patterns = detect_patterns(&candles);
+    let oscillator = calculate_oscillator(&candles);
     BidAskFlowData {
         candles: candles.into(),
+        oscillator: oscillator.into(),
         patterns: patterns.into(),
     }
+}
+
+fn calculate_oscillator(candles: &[BidAskFlowCandle]) -> Vec<BidAskFlowOscillatorPoint> {
+    candles
+        .iter()
+        .enumerate()
+        .map(|(index, candle)| {
+            let first = index.saturating_sub(OSCILLATOR_LOOKBACK_BARS - 1);
+            let (ask, bid) = candles[first..=index]
+                .iter()
+                .fold((0.0, 0.0), |(ask, bid), candle| {
+                    (ask + candle.ask_qty, bid + candle.bid_qty)
+                });
+            let total = ask + bid;
+            let value =
+                (total.is_finite() && total > 0.0).then(|| (ask / total * 100.0).clamp(0.0, 100.0));
+
+            BidAskFlowOscillatorPoint {
+                time: candle.time,
+                value,
+            }
+        })
+        .collect()
 }
 
 fn detect_patterns(candles: &[BidAskFlowCandle]) -> Vec<BidAskFlowPattern> {
@@ -256,7 +286,7 @@ mod tests {
 
     use crate::charts::{BidAskFlowCandle, BidAskFlowPatternKind};
 
-    use super::{calculate_attributes, detect_patterns};
+    use super::{calculate_attributes, calculate_oscillator, detect_patterns};
 
     #[test]
     fn cumulative_candles_scale_and_order_raw_ticks_without_reading_prices() {
@@ -319,6 +349,80 @@ mod tests {
         assert_eq!(result.candles.len(), 2);
         assert_eq!(result.candles[1].open, 4.0);
         assert_eq!(result.candles[1].close, 2.0);
+    }
+
+    #[test]
+    fn bid_ask_oscillator_measures_rolling_ask_share_with_neutral_at_fifty() {
+        let candles = [
+            BidAskFlowCandle {
+                time: 1.0,
+                open: 0.0,
+                high: 0.0,
+                low: 0.0,
+                close: 0.0,
+                ask_qty: 3.0,
+                bid_qty: 1.0,
+            },
+            BidAskFlowCandle {
+                time: 2.0,
+                open: 0.0,
+                high: 0.0,
+                low: 0.0,
+                close: 0.0,
+                ask_qty: 1.0,
+                bid_qty: 3.0,
+            },
+            BidAskFlowCandle {
+                time: 3.0,
+                open: 0.0,
+                high: 0.0,
+                low: 0.0,
+                close: 0.0,
+                ask_qty: 0.0,
+                bid_qty: 0.0,
+            },
+        ];
+
+        let oscillator = calculate_oscillator(&candles);
+
+        assert_eq!(oscillator[0].value, Some(75.0));
+        assert_eq!(oscillator[1].value, Some(50.0));
+        assert_eq!(oscillator[2].value, Some(50.0));
+    }
+
+    #[test]
+    fn bid_ask_oscillator_has_no_value_when_the_window_has_no_volume() {
+        let candles = [BidAskFlowCandle {
+            time: 1.0,
+            open: 0.0,
+            high: 0.0,
+            low: 0.0,
+            close: 0.0,
+            ask_qty: 0.0,
+            bid_qty: 0.0,
+        }];
+
+        assert_eq!(calculate_oscillator(&candles)[0].value, None);
+    }
+
+    #[test]
+    fn bid_ask_oscillator_drops_volume_older_than_fourteen_bars() {
+        let candles = (0..15)
+            .map(|index| BidAskFlowCandle {
+                time: index as f64,
+                open: 0.0,
+                high: 0.0,
+                low: 0.0,
+                close: 0.0,
+                ask_qty: if index == 0 { 1.0 } else { 0.0 },
+                bid_qty: if index == 0 { 0.0 } else { 1.0 },
+            })
+            .collect::<Vec<_>>();
+
+        let oscillator = calculate_oscillator(&candles);
+
+        assert_eq!(oscillator[0].value, Some(100.0));
+        assert_eq!(oscillator[14].value, Some(0.0));
     }
 
     #[test]

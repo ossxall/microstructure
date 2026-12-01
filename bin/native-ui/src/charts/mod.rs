@@ -39,9 +39,16 @@ pub struct BidAskFlowCandle {
     pub bid_qty: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BidAskFlowOscillatorPoint {
+    pub time: f64,
+    pub value: Option<f64>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BidAskFlowData {
     pub candles: Arc<[BidAskFlowCandle]>,
+    pub oscillator: Arc<[BidAskFlowOscillatorPoint]>,
     pub patterns: Arc<[BidAskFlowPattern]>,
 }
 

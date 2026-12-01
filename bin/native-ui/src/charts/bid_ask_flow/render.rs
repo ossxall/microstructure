@@ -8,14 +8,15 @@ use crate::{
     app_log::AppLogger,
     charts::shared::{self, show_waiting},
     charts::{
-        BidAskFlowCandle, BidAskFlowPattern, BidAskFlowPatternKind, ChartIndicatorData, ChartKind,
-        IndicatorSnapshot,
+        BidAskFlowCandle, BidAskFlowOscillatorPoint, BidAskFlowPattern, BidAskFlowPatternKind,
+        ChartIndicatorData, ChartKind, IndicatorSnapshot,
     },
     market::ChartSnapshot,
     theme::{GRID, LIME},
 };
 
 const RED: Color32 = Color32::from_rgb(255, 0, 0);
+const OSCILLATOR_COLOR: Color32 = Color32::from_rgb(147, 112, 219);
 const INITIAL_VISIBLE_BARS: usize = 200;
 const BAR_WIDTH_RATIO: f64 = 0.62;
 
@@ -45,6 +46,63 @@ pub fn show(
         feed_id,
         chart_id,
     )));
+    let oscillator_id = settings_id.with("oscillator");
+    let mut show_oscillator = ui
+        .ctx()
+        .data(|data| data.get_temp::<bool>(oscillator_id))
+        .unwrap_or(false);
+    ui.horizontal_wrapped(|ui| {
+        let cumulative = ui.selectable_label(!show_oscillator, "Cumulativo");
+        if cumulative.clicked() && show_oscillator {
+            show_oscillator = false;
+            logger.info(
+                Some(feed.to_owned()),
+                format!("Flujo Bid/Ask #{chart_id}: vista acumulativa activada"),
+            );
+        }
+        let oscillator = ui
+            .selectable_label(show_oscillator, "Oscilador 0–100")
+            .on_hover_text(format!(
+                "Participación Ask en el volumen total de las últimas {} barras. \
+                 50 = equilibrio; 80 = Ask dominante; 20 = Bid dominante.",
+                super::OSCILLATOR_LOOKBACK_BARS
+            ));
+        if oscillator.clicked() && !show_oscillator {
+            show_oscillator = true;
+            logger.info(
+                Some(feed.to_owned()),
+                format!("Flujo Bid/Ask #{chart_id}: oscilador Ask/Bid activado"),
+            );
+        }
+        if show_oscillator {
+            ui.separator();
+            ui.label(
+                egui::RichText::new(format!(
+                    "ASK / (ASK + BID) · {} barras",
+                    super::OSCILLATOR_LOOKBACK_BARS
+                ))
+                .color(GRID)
+                .small(),
+            );
+            if let Some(value) = data.oscillator.last().and_then(|point| point.value) {
+                ui.label(
+                    egui::RichText::new(format!("{value:.1}%"))
+                        .color(OSCILLATOR_COLOR)
+                        .monospace()
+                        .small(),
+                );
+            } else {
+                ui.label(egui::RichText::new("Sin volumen").color(GRID).small());
+            }
+        }
+    });
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(oscillator_id, show_oscillator));
+    if show_oscillator {
+        show_oscillator_plot(ui, feed_id, chart_id, timeframe, bars, &data.oscillator);
+        return;
+    }
+
     let mut show_heikin_ashi = ui
         .ctx()
         .data(|data| data.get_temp::<bool>(settings_id))
@@ -166,6 +224,106 @@ pub fn show(
                 draw_pattern(plot_ui, chart_id, pattern, y);
             }
         });
+}
+
+fn show_oscillator_plot(
+    ui: &mut egui::Ui,
+    feed_id: u64,
+    chart_id: u64,
+    timeframe: &str,
+    bars: &[crate::market::BarSnapshot],
+    oscillator: &[BidAskFlowOscillatorPoint],
+) {
+    let first_visible_bar = bars.len().saturating_sub(INITIAL_VISIBLE_BARS);
+    let (x_min, x_max) = shared::x_bounds(
+        &bars[first_visible_bar..],
+        shared::timeframe_seconds(timeframe),
+    );
+
+    Plot::new(("bid-ask-flow-oscillator", feed_id, chart_id))
+        .height(ui.available_height().max(120.0))
+        .default_x_bounds(x_min, x_max)
+        .default_y_bounds(0.0, 100.0)
+        .auto_bounds(egui::Vec2b::new(false, false))
+        .link_axis(
+            egui::Id::NULL.with(("ohlcv-time-axis", feed_id)),
+            egui::Vec2b::new(true, false),
+        )
+        .set_margin_fraction(egui::Vec2::new(0.05, 0.12))
+        .grid_color(GRID)
+        .y_axis_position(HPlacement::Right)
+        .show_axes(egui::Vec2b::new(true, true))
+        .show_x(true)
+        .allow_zoom(egui::Vec2b::new(true, false))
+        .allow_drag(egui::Vec2b::new(true, false))
+        .allow_scroll(egui::Vec2b::new(true, false))
+        .allow_axis_zoom_drag(false)
+        .allow_boxed_zoom(false)
+        .show(ui, |plot_ui| {
+            for (name, level, style) in [
+                ("Presión vendedora · 20", 20.0, LineStyle::dashed_dense()),
+                ("Equilibrio · 50", 50.0, LineStyle::dotted_dense()),
+                ("Presión compradora · 80", 80.0, LineStyle::dashed_dense()),
+            ] {
+                plot_ui.hline(
+                    HLine::new(name, level)
+                        .color(GRID)
+                        .style(style)
+                        .allow_hover(false),
+                );
+            }
+
+            let x_bounds = plot_ui.plot_bounds().range_x();
+            let visible = shared::visible_range(oscillator, &x_bounds, |point| point.time);
+            draw_oscillator(plot_ui, chart_id, &oscillator[visible]);
+        });
+}
+
+fn draw_oscillator(
+    plot_ui: &mut egui_plot::PlotUi<'_>,
+    chart_id: u64,
+    points: &[BidAskFlowOscillatorPoint],
+) {
+    let mut segment = Vec::new();
+    let mut segment_index = 0;
+    for point in points {
+        if let Some(value) = point.value.filter(|value| value.is_finite()) {
+            segment.push([point.time, value]);
+        } else {
+            add_oscillator_segment(plot_ui, chart_id, segment_index, &mut segment);
+            segment_index += 1;
+        }
+    }
+    add_oscillator_segment(plot_ui, chart_id, segment_index, &mut segment);
+}
+
+fn add_oscillator_segment(
+    plot_ui: &mut egui_plot::PlotUi<'_>,
+    chart_id: u64,
+    segment_index: usize,
+    segment: &mut Vec<[f64; 2]>,
+) {
+    if segment.len() == 1 {
+        plot_ui.points(
+            Points::new(
+                format!("bid-ask-flow-oscillator-{chart_id}-{segment_index}"),
+                std::mem::take(segment),
+            )
+            .radius(2.5)
+            .color(OSCILLATOR_COLOR)
+            .allow_hover(false),
+        );
+    } else if !segment.is_empty() {
+        plot_ui.line(
+            Line::new(
+                format!("bid-ask-flow-oscillator-{chart_id}-{segment_index}"),
+                std::mem::take(segment),
+            )
+            .color(OSCILLATOR_COLOR)
+            .width(2.0)
+            .allow_hover(false),
+        );
+    }
 }
 
 fn heikin_ashi(candles: &[BidAskFlowCandle]) -> Vec<BidAskFlowCandle> {

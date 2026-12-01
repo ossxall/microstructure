@@ -8,6 +8,7 @@ use crate::{
 
 pub(super) const TITLE: &str = "FLUJO BID/ASK · CUMULATIVO";
 pub(super) const MENU_LABEL: &str = "Flujo Bid/Ask";
+pub(super) const OSCILLATOR_LOOKBACK_BARS: usize = 14;
 
 pub(super) use render::show;
 
