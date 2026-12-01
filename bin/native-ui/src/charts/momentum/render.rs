@@ -6,7 +6,7 @@ use egui_plot::{
 
 use crate::{
     charts::shared::{self, show_waiting},
-    charts::{ChartIndicatorData, ChartKind, IndicatorSnapshot},
+    charts::{ChartIndicatorData, ChartKind, IndicatorSnapshot, MomentumPoint},
     market::ChartSnapshot,
     theme::{GRID, LIME, TEXT},
 };
@@ -15,7 +15,30 @@ use super::WARMUP_BARS;
 
 const BEARISH: Color32 = Color32::from_rgb(255, 0, 0);
 const DOUBTFUL: Color32 = Color32::from_rgb(255, 165, 0);
+const SPREAD_COLOR: Color32 = Color32::from_rgb(0, 191, 255);
 const INITIAL_VISIBLE_BARS: usize = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Direction {
+    Bullish,
+    Bearish,
+    Neutral,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MomentumReading {
+    time: f64,
+    spread: f64,
+    direction: Direction,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct MomentumPlot {
+    spread: Vec<[f64; 2]>,
+    bullish_crosses: Vec<[f64; 2]>,
+    bearish_crosses: Vec<[f64; 2]>,
+    latest: Option<MomentumReading>,
+}
 
 pub fn show(
     ui: &mut egui::Ui,
@@ -46,29 +69,15 @@ pub fn show(
         return;
     }
 
-    let visible_points = indicators
-        .points
-        .iter()
-        .filter(|point| point.bullish.is_some() && point.bearish.is_some())
-        .count();
+    let momentum = build_momentum_plot(&indicators.points);
     let doubtful_count = indicators
         .points
         .iter()
         .filter(|point| point.doubtful)
         .count();
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("ALCISTA").color(LIME).small());
-        ui.label(egui::RichText::new("BAJISTA").color(BEARISH).small());
-        ui.label(
-            egui::RichText::new(format!(
-                "{visible_points} puntos · {doubtful_count} barras dudosas"
-            ))
-            .color(TEXT)
-            .small(),
-        );
-    });
+    show_current_signal(ui, momentum.latest, doubtful_count);
 
-    if visible_points == 0 {
+    if momentum.spread.is_empty() {
         ui.label(
             egui::RichText::new(format!(
                 "Calentando Momentum: {} / {} barras",
@@ -86,27 +95,10 @@ pub fn show(
         shared::timeframe_seconds(timeframe),
     );
     let inverted_axis_zoom = reverse_axis_zoom_drag(ui, feed_id, chart_id);
-    let bullish = indicators
-        .points
-        .iter()
-        .filter_map(|point| point.bullish.map(|value| [point.time, value]))
-        .collect::<Vec<_>>();
-    let bearish = indicators
-        .points
-        .iter()
-        .filter_map(|point| point.bearish.map(|value| [point.time, value]))
-        .collect::<Vec<_>>();
-    let doubtful = indicators
-        .points
-        .iter()
-        .filter(|point| point.doubtful)
-        .map(|point| [point.time, 0.0])
-        .collect::<Vec<_>>();
 
-    Plot::new(("momentum", feed_id, chart_id))
+    Plot::new(("momentum-cross", feed_id, chart_id))
         .height(ui.available_height().max(120.0))
         .default_x_bounds(x_min, x_max)
-        .default_y_bounds(0.0, 1.0)
         .auto_bounds(Vec2b::new(false, true))
         .link_axis(
             egui::Id::NULL.with(("ohlcv-time-axis", feed_id)),
@@ -132,35 +124,141 @@ pub fn show(
             }
 
             plot_ui.hline(
-                HLine::new("Base 0", 0.0)
+                HLine::new("Equilibrio · cruce 0", 0.0)
                     .color(GRID)
                     .style(LineStyle::dotted_dense())
                     .allow_hover(false),
             );
-            if !bullish.is_empty() {
+            if !momentum.spread.is_empty() {
                 plot_ui.line(
-                    Line::new("Momentum alcista", PlotPoints::from(bullish))
-                        .color(LIME)
-                        .width(2.0)
-                        .allow_hover(false),
-                );
-                plot_ui.line(
-                    Line::new("Momentum bajista", PlotPoints::from(bearish))
-                        .color(BEARISH)
-                        .width(2.0)
-                        .style(LineStyle::dashed_dense())
-                        .allow_hover(false),
+                    Line::new(
+                        "Diferencial · alcista − bajista",
+                        PlotPoints::from(momentum.spread.clone()),
+                    )
+                    .color(SPREAD_COLOR)
+                    .width(2.0)
+                    .allow_hover(false),
                 );
             }
-            if !doubtful.is_empty() {
+            if !momentum.bullish_crosses.is_empty() {
                 plot_ui.points(
-                    Points::new("Integridad dudosa", PlotPoints::from(doubtful))
-                        .shape(MarkerShape::Circle)
-                        .color(DOUBTFUL)
-                        .radius(2.5),
+                    Points::new(
+                        "Cruce alcista",
+                        PlotPoints::from(momentum.bullish_crosses.clone()),
+                    )
+                    .shape(MarkerShape::Up)
+                    .color(LIME)
+                    .radius(5.0),
+                );
+            }
+            if !momentum.bearish_crosses.is_empty() {
+                plot_ui.points(
+                    Points::new(
+                        "Cruce bajista",
+                        PlotPoints::from(momentum.bearish_crosses.clone()),
+                    )
+                    .shape(MarkerShape::Down)
+                    .color(BEARISH)
+                    .radius(5.0),
+                );
+            }
+            if let Some(latest) = momentum.latest {
+                let (name, shape, color) = match latest.direction {
+                    Direction::Bullish => ("Ahora · alcista", MarkerShape::Up, LIME),
+                    Direction::Bearish => ("Ahora · bajista", MarkerShape::Down, BEARISH),
+                    Direction::Neutral => ("Ahora · equilibrio", MarkerShape::Circle, GRID),
+                };
+                plot_ui.points(
+                    Points::new(name, vec![[latest.time, latest.spread]])
+                        .shape(shape)
+                        .color(color)
+                        .radius(7.0),
                 );
             }
         });
+}
+
+fn build_momentum_plot(points: &[MomentumPoint]) -> MomentumPlot {
+    let mut plot = MomentumPlot::default();
+    let mut previous_direction: Option<Direction> = None;
+
+    for point in points {
+        let (Some(bullish), Some(bearish)) = (point.bullish, point.bearish) else {
+            continue;
+        };
+        let spread = bullish - bearish;
+        plot.spread.push([point.time, spread]);
+
+        let direction = if spread > 0.0 {
+            Direction::Bullish
+        } else if spread < 0.0 {
+            Direction::Bearish
+        } else {
+            Direction::Neutral
+        };
+        match direction {
+            Direction::Bullish => {
+                if previous_direction == Some(Direction::Bearish) {
+                    plot.bullish_crosses.push([point.time, 0.0]);
+                }
+                previous_direction = Some(Direction::Bullish);
+            }
+            Direction::Bearish => {
+                if previous_direction == Some(Direction::Bullish) {
+                    plot.bearish_crosses.push([point.time, 0.0]);
+                }
+                previous_direction = Some(Direction::Bearish);
+            }
+            Direction::Neutral => {}
+        }
+        plot.latest = Some(MomentumReading {
+            time: point.time,
+            spread,
+            direction,
+        });
+    }
+
+    plot
+}
+
+fn show_current_signal(ui: &mut egui::Ui, latest: Option<MomentumReading>, doubtful_count: usize) {
+    ui.horizontal_wrapped(|ui| {
+        if let Some(reading) = latest {
+            let (arrow, label, color) = match reading.direction {
+                Direction::Bullish => ("↑", "MOMENTUM ALCISTA", LIME),
+                Direction::Bearish => ("↓", "MOMENTUM BAJISTA", BEARISH),
+                Direction::Neutral => ("↔", "MOMENTUM EQUILIBRADO", GRID),
+            };
+            ui.label(
+                egui::RichText::new(format!("{arrow} {label}"))
+                    .color(color)
+                    .strong()
+                    .size(16.0),
+            );
+            ui.separator();
+            ui.label(
+                egui::RichText::new(format!("Δ {:+.4}", reading.spread))
+                    .color(color)
+                    .monospace(),
+            )
+            .on_hover_text("Δ = momentum alcista − momentum bajista");
+        }
+
+        ui.separator();
+        ui.label(
+            egui::RichText::new("El cruce por 0 cambia la dirección")
+                .color(TEXT)
+                .small(),
+        );
+        if doubtful_count > 0 {
+            ui.separator();
+            ui.label(
+                egui::RichText::new(format!("{doubtful_count} barras con integridad dudosa"))
+                    .color(DOUBTFUL)
+                    .small(),
+            );
+        }
+    });
 }
 
 fn reverse_axis_zoom_drag(
@@ -168,7 +266,7 @@ fn reverse_axis_zoom_drag(
     feed_id: u64,
     chart_id: u64,
 ) -> Option<(Axis, PlotBounds)> {
-    let plot_id = ui.make_persistent_id(egui::IdSalt::new(("momentum", feed_id, chart_id)));
+    let plot_id = ui.make_persistent_id(egui::IdSalt::new(("momentum-cross", feed_id, chart_id)));
     let previous_transform = PlotMemory::load(ui.ctx(), plot_id)?.transform();
     let plot_rect = *previous_transform.frame();
     let available_rect = ui.available_rect_before_wrap();
@@ -187,14 +285,14 @@ fn reverse_axis_zoom_drag(
     let x_axis_response = ui
         .interact(
             x_axis_rect,
-            ui.make_persistent_id(("momentum-x-axis-zoom", feed_id, chart_id)),
+            ui.make_persistent_id(("momentum-cross-x-axis-zoom", feed_id, chart_id)),
             egui::Sense::drag(),
         )
         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
     let y_axis_response = ui
         .interact(
             y_axis_rect,
-            ui.make_persistent_id(("momentum-y-axis-zoom", feed_id, chart_id)),
+            ui.make_persistent_id(("momentum-cross-y-axis-zoom", feed_id, chart_id)),
             egui::Sense::drag(),
         )
         .on_hover_cursor(egui::CursorIcon::ResizeVertical);
@@ -235,11 +333,77 @@ fn inverted_axis_zoom_factor(delta: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::inverted_axis_zoom_factor;
+    use crate::charts::MomentumPoint;
+
+    use super::{Direction, build_momentum_plot, inverted_axis_zoom_factor};
 
     #[test]
     fn axis_drag_zoom_direction_is_inverted() {
         assert!(inverted_axis_zoom_factor(10.0) < 1.0);
         assert!(inverted_axis_zoom_factor(-10.0) > 1.0);
+    }
+
+    #[test]
+    fn differential_crosses_zero_and_marks_each_direction_change() {
+        let points = [
+            point(1.0, Some(1.0), Some(3.0)),
+            point(2.0, Some(2.0), Some(1.0)),
+            point(3.0, Some(1.0), Some(2.0)),
+        ];
+
+        let plot = build_momentum_plot(&points);
+
+        assert_eq!(plot.spread, [[1.0, -2.0], [2.0, 1.0], [3.0, -1.0]]);
+        assert_eq!(plot.bullish_crosses, [[2.0, 0.0]]);
+        assert_eq!(plot.bearish_crosses, [[3.0, 0.0]]);
+        assert_eq!(
+            plot.latest,
+            Some(super::MomentumReading {
+                time: 3.0,
+                spread: -1.0,
+                direction: Direction::Bearish,
+            })
+        );
+    }
+
+    #[test]
+    fn exact_balance_is_neutral_and_does_not_create_a_false_cross() {
+        let points = [
+            point(1.0, Some(2.0), Some(1.0)),
+            point(2.0, Some(1.0), Some(1.0)),
+        ];
+
+        let plot = build_momentum_plot(&points);
+
+        assert!(plot.bullish_crosses.is_empty());
+        assert!(plot.bearish_crosses.is_empty());
+        assert_eq!(
+            plot.latest.map(|reading| reading.direction),
+            Some(Direction::Neutral)
+        );
+    }
+
+    #[test]
+    fn warmup_points_are_skipped_until_both_sides_are_available() {
+        let points = [point(1.0, None, None), point(2.0, Some(1.0), Some(2.0))];
+
+        let plot = build_momentum_plot(&points);
+
+        assert_eq!(plot.spread, [[2.0, -1.0]]);
+        assert!(plot.bullish_crosses.is_empty());
+        assert!(plot.bearish_crosses.is_empty());
+        assert_eq!(
+            plot.latest.map(|reading| reading.direction),
+            Some(Direction::Bearish)
+        );
+    }
+
+    fn point(time: f64, bullish: Option<f64>, bearish: Option<f64>) -> MomentumPoint {
+        MomentumPoint {
+            time,
+            bullish,
+            bearish,
+            doubtful: false,
+        }
     }
 }

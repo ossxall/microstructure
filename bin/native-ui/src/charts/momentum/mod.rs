@@ -8,7 +8,7 @@ use crate::{
 
 const WARMUP_BARS: usize = 30;
 
-pub(super) const TITLE: &str = "MOMENTUM ALCISTA/BAJISTA";
+pub(super) const TITLE: &str = "CRUCE DE MOMENTUM";
 pub(super) const MENU_LABEL: &str = "Momentum";
 
 pub(super) use render::show;
