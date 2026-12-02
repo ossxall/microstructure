@@ -45,6 +45,8 @@ struct ChartTab {
 type ChartLayout = Vec<Chart>;
 
 const CHARTS_PER_PAGE: usize = 4;
+const CHARTS_ON_FIRST_PAGE: usize = 2;
+const MAIN_TO_SQUEEZE_HEIGHT_RATIO: f32 = 2.0;
 const MAX_CHART_PAGES: usize = 3;
 const MAX_CHARTS: usize = 8;
 const SOURCE_OPTIONS: [(&str, &str); 1] = [("Binance", "binance")];
@@ -1109,6 +1111,11 @@ impl eframe::App for ChartApp {
             let chart_count = tab.charts.len();
             let page_range = chart_page_range(chart_count, tab.active_chart_page);
             let page_chart_count = page_range.len();
+            let main_squeeze_page = tab.active_chart_page == 0
+                && page_range.start == 0
+                && page_chart_count == CHARTS_ON_FIRST_PAGE
+                && tab.charts[0].kind == ChartKind::Main
+                && tab.charts[1].kind == ChartKind::Squeeze;
             let snapshot = tab.snapshot_rx.borrow().clone();
             let indicators = tab.indicator_rx.borrow().clone();
             let feed = feed_label(&tab.key);
@@ -1120,8 +1127,12 @@ impl eframe::App for ChartApp {
                 .take(page_chart_count)
                 .enumerate()
             {
-                let (default_pos, default_size, min_size) =
-                    chart_window_geometry(chart_area, index, page_chart_count);
+                let (default_pos, default_size, min_size) = chart_page_window_geometry(
+                    chart_area,
+                    index,
+                    page_chart_count,
+                    main_squeeze_page,
+                );
                 let closed = charts::show_window(
                     ui.ctx(),
                     chart,
@@ -1251,27 +1262,35 @@ fn add_chart_to_layout(chart_layout: &mut ChartLayout, chart: Chart) -> bool {
 }
 
 fn chart_page_count(chart_count: usize) -> usize {
-    1usize
-        .saturating_add(chart_count.saturating_sub(1).div_ceil(CHARTS_PER_PAGE))
-        .clamp(1, MAX_CHART_PAGES)
+    if chart_count <= CHARTS_ON_FIRST_PAGE {
+        1
+    } else {
+        1usize
+            .saturating_add(
+                chart_count
+                    .saturating_sub(CHARTS_ON_FIRST_PAGE)
+                    .div_ceil(CHARTS_PER_PAGE),
+            )
+            .clamp(1, MAX_CHART_PAGES)
+    }
 }
 
 fn chart_page_range(chart_count: usize, page: usize) -> std::ops::Range<usize> {
     let page = page.min(MAX_CHART_PAGES - 1);
     let (start, end) = if page == 0 {
-        (0, 1)
+        (0, CHARTS_ON_FIRST_PAGE)
     } else {
-        let start = 1 + (page - 1) * CHARTS_PER_PAGE;
+        let start = CHARTS_ON_FIRST_PAGE + (page - 1) * CHARTS_PER_PAGE;
         (start, start + CHARTS_PER_PAGE)
     };
     start.min(chart_count)..end.min(chart_count)
 }
 
 fn chart_page_for_chart_index(index: usize) -> usize {
-    if index == 0 {
+    if index < CHARTS_ON_FIRST_PAGE {
         0
     } else {
-        1 + (index - 1) / CHARTS_PER_PAGE
+        1 + (index - CHARTS_ON_FIRST_PAGE) / CHARTS_PER_PAGE
     }
 }
 
@@ -1314,6 +1333,36 @@ fn chart_window_geometry(
     (position, size, min_size)
 }
 
+fn chart_page_window_geometry(
+    chart_area: egui::Rect,
+    index: usize,
+    chart_count: usize,
+    main_squeeze_page: bool,
+) -> (egui::Pos2, egui::Vec2, egui::Vec2) {
+    if main_squeeze_page && chart_count == CHARTS_ON_FIRST_PAGE {
+        let main_height = chart_area.height() * MAIN_TO_SQUEEZE_HEIGHT_RATIO
+            / (MAIN_TO_SQUEEZE_HEIGHT_RATIO + 1.0);
+        let height = if index == 0 {
+            main_height
+        } else {
+            chart_area.height() - main_height
+        }
+        .max(1.0);
+        let size = egui::vec2(chart_area.width(), height).min(chart_area.size());
+        let top = if index == 0 {
+            chart_area.top()
+        } else {
+            chart_area.top() + main_height
+        };
+        let position = egui::pos2(chart_area.left(), top);
+        let min_size = egui::vec2((size.x * 0.55).min(260.0), (size.y * 0.55).min(180.0))
+            .max(egui::vec2(1.0, 1.0));
+        (position, size, min_size)
+    } else {
+        chart_window_geometry(chart_area, index, chart_count)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::charts::{Chart, ChartKind};
@@ -1321,8 +1370,9 @@ mod tests {
     use super::{
         ChartLayout, MAX_CHART_PAGES, MAX_CHARTS, add_chart_to_layout, bar_close_countdown_seconds,
         bar_close_timestamp_ms, calculate_stop_loss_prices, can_close_chart, chart_page_count,
-        chart_page_for_chart_index, chart_page_range, chart_window_geometry, format_countdown,
-        format_market_price, remove_chart_from_layout, source_label, symbols_for_source,
+        chart_page_for_chart_index, chart_page_range, chart_page_window_geometry,
+        chart_window_geometry, format_countdown, format_market_price, remove_chart_from_layout,
+        source_label, symbols_for_source,
     };
     use eframe::egui::{Rect, pos2};
 
@@ -1372,6 +1422,23 @@ mod tests {
     }
 
     #[test]
+    fn main_and_squeeze_are_stacked_vertically_on_the_first_page() {
+        let area = Rect::from_min_max(pos2(20.0, 40.0), pos2(1220.0, 740.0));
+        let (main_pos, main_size, _) = chart_page_window_geometry(area, 0, 2, true);
+        let (squeeze_pos, squeeze_size, _) = chart_page_window_geometry(area, 1, 2, true);
+        let main = Rect::from_min_size(main_pos, main_size);
+        let squeeze = Rect::from_min_size(squeeze_pos, squeeze_size);
+
+        assert_eq!(main.min, area.min);
+        assert_eq!(squeeze.min.x, main.min.x);
+        assert_eq!(squeeze.min.y, main.max.y);
+        assert_eq!(main.width(), area.width());
+        assert_eq!(squeeze.width(), area.width());
+        assert_eq!(squeeze.max, area.max);
+        assert!((main.height() - squeeze.height() * 2.0).abs() < 0.001);
+    }
+
+    #[test]
     fn adding_and_removing_charts_only_changes_the_requested_tab() {
         let mut first_tab_charts = layout(&[1, 2]);
         let second_tab_charts = layout(&[3, 4]);
@@ -1409,21 +1476,24 @@ mod tests {
     }
 
     #[test]
-    fn main_has_page_one_to_itself_and_other_charts_follow_on_later_pages() {
+    fn main_and_squeeze_share_page_one_and_remaining_charts_follow() {
         assert_eq!(chart_page_count(0), 1);
         assert_eq!(chart_page_count(1), 1);
-        assert_eq!(chart_page_count(2), 2);
-        assert_eq!(chart_page_count(5), 2);
-        assert_eq!(chart_page_count(6), 3);
+        assert_eq!(chart_page_count(2), 1);
+        assert_eq!(chart_page_count(3), 2);
+        assert_eq!(chart_page_count(6), 2);
+        assert_eq!(chart_page_count(7), 3);
         assert_eq!(chart_page_count(8), 3);
 
-        assert_eq!(chart_page_range(5, 0), 0..1);
-        assert_eq!(chart_page_range(5, 1), 1..5);
-        assert_eq!(chart_page_range(8, 1), 1..5);
-        assert_eq!(chart_page_range(8, 2), 5..8);
+        assert_eq!(chart_page_range(8, 0), 0..2);
+        assert_eq!(chart_page_range(5, 1), 2..5);
+        assert_eq!(chart_page_range(8, 1), 2..6);
+        assert_eq!(chart_page_range(8, 2), 6..8);
         assert_eq!(chart_page_for_chart_index(0), 0);
-        assert_eq!(chart_page_for_chart_index(1), 1);
-        assert_eq!(chart_page_for_chart_index(5), 2);
+        assert_eq!(chart_page_for_chart_index(1), 0);
+        assert_eq!(chart_page_for_chart_index(2), 1);
+        assert_eq!(chart_page_for_chart_index(5), 1);
+        assert_eq!(chart_page_for_chart_index(6), 2);
     }
 
     #[test]

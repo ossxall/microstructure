@@ -97,7 +97,7 @@ pub fn show(
     let squeeze_off = points_for_state(&data.points, SqueezeState::Off);
 
     Plot::new(("squeeze", feed_id, chart_id))
-        .height(ui.available_height().max(120.0))
+        .height(ui.available_height().max(80.0))
         .default_x_bounds(x_min, x_max)
         .default_y_bounds(-1.0, 1.0)
         .auto_bounds(Vec2b::new(false, true))

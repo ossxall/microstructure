@@ -11,10 +11,12 @@ import statistics
 import sys
 import time as time_module
 import unicodedata
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from market_schedule import format_market_recommendations
 
 
 BINANCE_FUTURES_API = "https://fapi.binance.com"
@@ -89,7 +91,7 @@ def request_json(endpoint: str, params: dict[str, object] | None = None) -> obje
         except HTTPError as error:
             if error.code not in (418, 429, 500, 502, 503, 504) or attempt == 2:
                 raise
-        except (TimeoutError, URLError):
+        except OSError:
             if attempt == 2:
                 raise
         time_module.sleep(1 + attempt)
@@ -144,7 +146,7 @@ def matching_quote_volumes(
             open_ms / 1000, tz=timezone.utc
         ).astimezone(local_timezone)
         if (
-            local_open < target
+            local_open <= target
             and local_open.weekday() == target_weekday
             and local_open.hour == target_hour
         ):
@@ -255,10 +257,11 @@ def main() -> int:
         f"({local_timezone.key})",
         flush=True,
     )
+    print(format_market_recommendations(target), flush=True)
 
     try:
         candidates = get_candidates(args.candidatos)
-    except (HTTPError, URLError, TimeoutError, KeyError, TypeError, ValueError) as error:
+    except (OSError, KeyError, TypeError, ValueError) as error:
         print(f"Error consultando Binance: {error}", file=sys.stderr)
         return 1
 
@@ -279,7 +282,7 @@ def main() -> int:
             symbol = futures[future]
             try:
                 results.append(future.result())
-            except (HTTPError, URLError, TimeoutError, KeyError, TypeError, ValueError) as error:
+            except (OSError, KeyError, TypeError, ValueError) as error:
                 print(f"Aviso: se omite {symbol}: {error}", file=sys.stderr)
 
     results.sort(key=lambda result: result[1], reverse=True)
@@ -290,7 +293,10 @@ def main() -> int:
         )
         return 1
 
-    print("\nRanking por mediana de volumen cotizado histórico (USDT):")
+    print(
+        f"\nRanking por mediana de volumen cotizado histórico (USDT), "
+        f"entre los {len(candidates)} candidatos con mayor volumen en 24 h:"
+    )
     print(f"{' #':>2}  {'Par':<18} {'Mediana USDT':>18} {'Muestras':>10}")
     for rank, (symbol, turnover, sample_count) in enumerate(results[: args.top], start=1):
         print(

@@ -113,7 +113,7 @@ pub enum ChartKind {
 
 impl ChartKind {
     pub const ALL: [Self; 3] = [Self::Main, Self::Adx, Self::Squeeze];
-    pub const DEFAULT: [Self; 2] = [Self::Main, Self::Adx];
+    pub const DEFAULT: [Self; 3] = [Self::Main, Self::Squeeze, Self::Adx];
 
     pub const fn title(self) -> &'static str {
         match self {
@@ -242,12 +242,15 @@ mod tests {
     use super::ChartKind;
 
     #[test]
-    fn squeeze_is_available_without_being_added_to_the_default_layout() {
+    fn squeeze_is_included_in_the_default_layout_after_main() {
         assert_eq!(
             ChartKind::ALL,
             [ChartKind::Main, ChartKind::Adx, ChartKind::Squeeze]
         );
-        assert_eq!(ChartKind::DEFAULT, [ChartKind::Main, ChartKind::Adx]);
+        assert_eq!(
+            ChartKind::DEFAULT,
+            [ChartKind::Main, ChartKind::Squeeze, ChartKind::Adx]
+        );
     }
 
     #[test]
