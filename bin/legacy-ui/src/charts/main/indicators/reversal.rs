@@ -3,6 +3,10 @@ use crate::{
     market::BarSnapshot,
 };
 
+#[cfg(test)]
+#[path = "property_tests.rs"]
+mod property_tests;
+
 const ENVELOPE_LEN: usize = 55;
 const ENVELOPE_MULTIPLIER: f64 = 4.0;
 const TRAP_WINDOW: usize = 10;
