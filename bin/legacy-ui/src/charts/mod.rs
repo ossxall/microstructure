@@ -19,6 +19,45 @@ pub use indicator_worker::{IndicatorWorkerConfig, spawn_indicator_worker};
 pub struct MainIndicatorData {
     pub ema_55: Arc<[[f64; 2]]>,
     pub ema_200: Arc<[[f64; 2]]>,
+    pub reversal: ReversalIndicatorData,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReversalPoint {
+    pub time: f64,
+    pub high: f64,
+    pub low: f64,
+    pub upper_band: Option<f64>,
+    pub lower_band: Option<f64>,
+    pub rsi: Option<f64>,
+    pub bull_entry: bool,
+    pub bear_entry: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReversalSide {
+    Bull,
+    Bear,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReversalTrade {
+    pub side: ReversalSide,
+    pub entry_time: f64,
+    pub entry_price: f64,
+    pub target: f64,
+    pub stop: Option<f64>,
+    pub exit_time: Option<f64>,
+    pub rsi: Option<f64>,
+    pub rsi_bucket: usize,
+    pub win_probability_pct: Option<u32>,
+    pub is_win: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ReversalIndicatorData {
+    pub points: Arc<[ReversalPoint]>,
+    pub trades: Arc<[ReversalTrade]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
