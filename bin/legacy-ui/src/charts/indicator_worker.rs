@@ -42,6 +42,7 @@ pub fn spawn_indicator_worker(config: IndicatorWorkerConfig) -> thread::JoinHand
         .name(format!("chart-indicators-{feed_id}"))
         .spawn(move || {
             let mut adx_error_active = false;
+            let mut squeeze_error_active = false;
             while update_rx.recv().is_ok() {
                 // The watch channels keep only the latest snapshot and plan.
                 while matches!(update_rx.try_recv(), Ok(())) {}
@@ -73,6 +74,20 @@ pub fn spawn_indicator_worker(config: IndicatorWorkerConfig) -> thread::JoinHand
                         adx_error_active = false;
                     }
                 }
+                if let Some(ChartIndicatorData::Squeeze(data)) = charts.get(&ChartKind::Squeeze) {
+                    if let Some(error) = &data.error {
+                        if !squeeze_error_active {
+                            logger.warning(
+                                Some(feed.clone()),
+                                format!("No se pudo calcular Squeeze: {error}"),
+                            );
+                            squeeze_error_active = true;
+                        }
+                    } else if squeeze_error_active {
+                        logger.info(Some(feed.clone()), "El cálculo de Squeeze se recuperó");
+                        squeeze_error_active = false;
+                    }
+                }
 
                 indicator_tx.send_replace(Arc::new(IndicatorSnapshot {
                     source_generation: snapshot.generation,
@@ -101,11 +116,12 @@ mod tests {
     use super::{IndicatorWorkerConfig, spawn_indicator_worker};
 
     #[test]
-    fn worker_publishes_main_and_adx_results_for_the_tab_chart_plan() {
+    fn worker_publishes_indicator_results_for_the_tab_chart_plan() {
         let (snapshot_tx, snapshot_rx) = watch::channel(Arc::new(ChartSnapshot::default()));
         let (plan_tx, plan_rx) = watch::channel(Arc::<[Chart]>::from([
             Chart::new(1, ChartKind::Main),
             Chart::new(2, ChartKind::Adx),
+            Chart::new(3, ChartKind::Squeeze),
         ]));
         let (signal_tx, signal_rx) = mpsc::sync_channel(1);
         let (indicator_tx, indicator_rx) = watch::channel(Arc::new(IndicatorSnapshot::default()));
@@ -137,6 +153,10 @@ mod tests {
             result.charts.get(&ChartKind::Adx),
             Some(ChartIndicatorData::Adx(_))
         ));
-        assert_eq!(result.charts.len(), 2);
+        assert!(matches!(
+            result.charts.get(&ChartKind::Squeeze),
+            Some(ChartIndicatorData::Squeeze(_))
+        ));
+        assert_eq!(result.charts.len(), 3);
     }
 }
