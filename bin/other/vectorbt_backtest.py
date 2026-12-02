@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Basic SMA crossover backtest for Binance USDⓈ-M BTCUSDT perpetual futures."""
+"""RSI backtest for Binance USDⓈ-M BTCUSDT perpetual futures."""
 
 from __future__ import annotations
 
@@ -132,50 +132,67 @@ def download_klines(
     )
 
 
+def calculate_rsi(close: pd.Series, period: int = 14) -> pd.Series:
+    """Calculate Wilder-style RSI."""
+    if period < 1:
+        raise ValueError("El período del RSI debe ser positivo")
+
+    changes = close.diff()
+    average_gain = changes.clip(lower=0).ewm(
+        alpha=1 / period, min_periods=period, adjust=False
+    ).mean()
+    average_loss = -changes.clip(upper=0).ewm(
+        alpha=1 / period, min_periods=period, adjust=False
+    ).mean()
+    relative_strength = average_gain / average_loss
+    rsi = 100 - 100 / (1 + relative_strength)
+    return rsi.where(average_loss.ne(0), 100.0)
+
+
 def build_signals(
-    close: pd.Series, fast_window: int, slow_window: int
+    primary_candles: pd.DataFrame,
+    hourly_candles: pd.DataFrame,
+    primary_interval: str,
 ) -> tuple[pd.Series, pd.Series, pd.Series, pd.Series]:
-    """Create SMA crossover signals, shifted one bar to avoid look-ahead."""
-    if fast_window < 1 or slow_window <= fast_window:
-        raise ValueError("Se requiere 1 <= --fast < --slow")
+    """Build long RSI signals and align them to the hourly execution candles."""
+    primary_rsi = calculate_rsi(primary_candles["close"])
+    hourly_rsi = calculate_rsi(hourly_candles["close"])
 
-    fast_sma = close.rolling(fast_window, min_periods=fast_window).mean()
-    slow_sma = close.rolling(slow_window, min_periods=slow_window).mean()
-    cross_up = fast_sma.gt(slow_sma) & fast_sma.shift(1).le(slow_sma.shift(1))
-    cross_down = fast_sma.lt(slow_sma) & fast_sma.shift(1).ge(slow_sma.shift(1))
+    primary_hours = int(primary_interval[:-1])
+    primary_close_times = primary_candles.index + pd.Timedelta(hours=primary_hours)
+    hourly_close_times = hourly_candles.index + pd.Timedelta(hours=1)
+    primary_rsi.index = primary_close_times
+    primary_rsi_on_hourly = primary_rsi.reindex(hourly_close_times, method="ffill")
+    primary_rsi_on_hourly.index = hourly_candles.index
 
-    # Signals calculated at candle close are acted on at the next candle close.
-    long_entries = cross_up.shift(1, fill_value=False)
-    short_entries = cross_down.shift(1, fill_value=False)
-    long_exits = short_entries.copy()
-    short_exits = long_entries.copy()
-    return long_entries, long_exits, short_entries, short_exits
+    # Signals are known at candle close and acted on at the next hourly close.
+    long_entries = primary_rsi_on_hourly.lt(33).shift(1, fill_value=False)
+    long_exits = hourly_rsi.ge(60).shift(1, fill_value=False)
+    return primary_rsi_on_hourly, hourly_rsi, long_entries, long_exits
 
 
 def create_portfolio(
-    close: pd.Series,
-    signals: tuple[pd.Series, pd.Series, pd.Series, pd.Series],
+    hourly_candles: pd.DataFrame,
+    signals: tuple[pd.Series, pd.Series],
     *,
-    direction: str,
     cash: float,
     exposure: float,
     fee: float,
     slippage: float,
     frequency: str,
 ) -> vbt.Portfolio:
-    long_entries, long_exits, short_entries, _short_exits = signals
-    target_weight = pd.Series(float("nan"), index=close.index, dtype=float)
-    if direction == "long-only":
-        target_weight.loc[long_entries] = exposure
-        target_weight.loc[long_exits] = 0.0
-    else:
-        target_weight.loc[long_entries] = exposure
-        target_weight.loc[short_entries] = -exposure
-
-    return vbt.Portfolio.from_orders(
-        close,
-        size=target_weight,
-        size_type="targetpercent",
+    long_entries, long_exits = signals
+    return vbt.Portfolio.from_signals(
+        hourly_candles["close"],
+        entries=long_entries,
+        exits=long_exits,
+        open=hourly_candles["open"],
+        high=hourly_candles["high"],
+        low=hourly_candles["low"],
+        size=exposure,
+        size_type="percent",
+        direction="longonly",
+        sl_stop=0.03,
         fees=fee,
         slippage=slippage,
         init_cash=cash,
@@ -185,14 +202,14 @@ def create_portfolio(
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Backtest SMA sencillo en futuros USDⓈ-M de Binance con vectorbt."
+        description="Backtest RSI en futuros USDⓈ-M de Binance con vectorbt."
     )
     parser.add_argument("--symbol", default="BTCUSDT", help="Símbolo USDⓈ-M")
     parser.add_argument(
         "--interval",
         default="1h",
-        choices=sorted(SUPPORTED_INTERVALS),
-        help="Intervalo de vela (por defecto: 1h)",
+        choices=("1h", "4h"),
+        help="Temporalidad principal para la entrada (1h o 4h; por defecto: 1h)",
     )
     parser.add_argument(
         "--start",
@@ -203,14 +220,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--end",
         help="Fin UTC ISO-8601; por defecto, ahora",
     )
-    parser.add_argument("--fast", type=int, default=20, help="Ventana SMA rápida")
-    parser.add_argument("--slow", type=int, default=50, help="Ventana SMA lenta")
-    parser.add_argument(
-        "--direction",
-        choices=("both", "long-only"),
-        default="both",
-        help="Operar ambos lados o solo long (por defecto: both)",
-    )
     parser.add_argument(
         "--cash", type=float, default=10_000.0, help="Capital inicial en USDT"
     )
@@ -218,7 +227,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--exposure",
         type=float,
         default=0.95,
-        help="Exposición objetivo sobre el equity, entre 0 y 1 (por defecto: 0.95)",
+        help=(
+            "Porcentaje del capital disponible por entrada, entre 0 y 1 "
+            "(por defecto: 0.95)"
+        ),
     )
     parser.add_argument(
         "--fee",
@@ -255,38 +267,43 @@ def main() -> int:
     symbol = args.symbol.upper()
 
     print(f"Descargando {symbol} {args.interval} USDⓈ-M desde Binance...")
-    candles = download_klines(symbol, args.interval, start, end)
-    signals = build_signals(candles["close"], args.fast, args.slow)
+    primary_candles = download_klines(symbol, args.interval, start, end)
+    hourly_candles = (
+        primary_candles
+        if args.interval == "1h"
+        else download_klines(symbol, "1h", start, end)
+    )
+    primary_rsi, hourly_rsi, long_entries, long_exits = build_signals(
+        primary_candles, hourly_candles, args.interval
+    )
     portfolio = create_portfolio(
-        candles["close"],
-        signals,
-        direction=args.direction,
+        hourly_candles,
+        (long_entries, long_exits),
         cash=args.cash,
         exposure=args.exposure,
         fee=args.fee,
         slippage=args.slippage,
-        frequency=pandas_frequency(args.interval),
+        frequency=pandas_frequency("1h"),
     )
 
-    long_entries, long_exits, short_entries, short_exits = signals
-    result = candles.copy()
-    result["sma_fast"] = candles["close"].rolling(
-        args.fast, min_periods=args.fast
-    ).mean()
-    result["sma_slow"] = candles["close"].rolling(
-        args.slow, min_periods=args.slow
-    ).mean()
+    result = hourly_candles.copy()
+    result["primary_rsi"] = primary_rsi
+    result["rsi_1h"] = hourly_rsi
     result["long_entry"] = long_entries
     result["long_exit"] = long_exits
-    result["short_entry"] = short_entries
-    result["short_exit"] = short_exits
     result["equity"] = portfolio.value()
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     result.to_csv(args.output, index_label="open_time")
 
-    print(f"Velas: {len(candles):,} ({candles.index[0]} — {candles.index[-1]})")
-    print(f"Dirección: {args.direction}; exposición objetivo: {args.exposure:.0%}")
+    print(
+        f"Velas 1h: {len(hourly_candles):,} "
+        f"({hourly_candles.index[0]} — {hourly_candles.index[-1]})"
+    )
+    print(
+        f"Entrada: RSI(14) {args.interval} < 33; salida: RSI(14) 1h >= 60; "
+        f"stop-loss: -3%; exposición: {args.exposure:.0%}"
+    )
     print(f"Resultados CSV: {args.output}")
     print("\nEstadísticas vectorbt:")
     print(portfolio.stats().to_string())

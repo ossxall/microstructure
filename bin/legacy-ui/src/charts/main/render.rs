@@ -235,7 +235,7 @@ pub fn show(
 
         if let Some(wave) = main_indicators.map(|indicators| &indicators.wave) {
             let visible_point_range =
-                shared::visible_range(&wave.points, &x_bounds, |point| point.time);
+                shared::visible_range_with_neighbors(&wave.points, &x_bounds, |point| point.time);
             add_wave_fills(plot_ui, chart_id, &wave.points[visible_point_range]);
         }
 
@@ -287,13 +287,16 @@ pub fn show(
             let visible_wave_range =
                 shared::visible_range(&wave.points, &x_bounds, |point| point.time);
             let visible_wave_points = &wave.points[visible_wave_range];
+            let visible_wave_line_range =
+                shared::visible_range_with_neighbors(&wave.points, &x_bounds, |point| point.time);
+            let visible_wave_line_points = &wave.points[visible_wave_line_range];
             for (name, color, width, select_value) in [
                 ("Wave banda superior", WAVE_BAND, 1.0, 0_usize),
                 ("Wave banda inferior", WAVE_BAND, 1.0, 1_usize),
                 ("Wave basis", Color32::from_gray(170), 1.3, 2_usize),
                 ("Wave EMA 3", WAVE_FAST, 2.0, 3_usize),
             ] {
-                let points = visible_wave_points
+                let points = visible_wave_line_points
                     .iter()
                     .filter_map(|point| {
                         let value = match select_value {

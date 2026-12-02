@@ -47,9 +47,20 @@ pub(super) fn visible_range<T>(
     start..end
 }
 
+/// Include one adjacent point on each side so lines and filled areas can be
+/// clipped at the plot bounds instead of ending at the first visible sample.
+pub(super) fn visible_range_with_neighbors<T>(
+    points: &[T],
+    x_bounds: &RangeInclusive<f64>,
+    x: impl Fn(&T) -> f64,
+) -> Range<usize> {
+    let visible = visible_range(points, x_bounds, &x);
+    visible.start.saturating_sub(1)..(visible.end + 1).min(points.len())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::visible_range;
+    use super::{visible_range, visible_range_with_neighbors};
 
     #[test]
     fn visible_range_includes_points_on_both_bounds() {
@@ -67,6 +78,37 @@ mod tests {
         assert_eq!(visible_range(&points, &(3.0..=4.0), |point| point.0), 2..2);
         assert_eq!(
             visible_range::<(f64, &str)>(&[], &(1.0..=2.0), |point| point.0),
+            0..0
+        );
+    }
+
+    #[test]
+    fn visible_range_with_neighbors_keeps_crossing_segments() {
+        let points = [
+            (1.0, "first"),
+            (2.0, "second"),
+            (3.0, "third"),
+            (4.0, "last"),
+        ];
+
+        assert_eq!(
+            visible_range_with_neighbors(&points, &(1.5..=2.5), |point| point.0),
+            0..3
+        );
+        assert_eq!(
+            visible_range_with_neighbors(&points, &(1.5..=1.9), |point| point.0),
+            0..2
+        );
+        assert_eq!(
+            visible_range_with_neighbors(&points, &(-2.0..=0.0), |point| point.0),
+            0..1
+        );
+        assert_eq!(
+            visible_range_with_neighbors(&points, &(5.0..=6.0), |point| point.0),
+            3..4
+        );
+        assert_eq!(
+            visible_range_with_neighbors::<(f64, &str)>(&[], &(1.0..=2.0), |point| point.0),
             0..0
         );
     }
