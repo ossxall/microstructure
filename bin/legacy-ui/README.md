@@ -46,8 +46,10 @@ El catálogo incluye solo:
 Cada pestaña conserva sus Charts, su feed y sus snapshots. Los cálculos de EMA y
 ADX se ejecutan fuera del render en un worker de indicadores por pestaña, que
 publica resultados inmutables asociados a la generación del snapshot de mercado.
-Los Charts mantienen sus ventanas redimensionables y movibles; los controles de
-página siguen disponibles para layouts con Charts duplicados.
+La página 1 muestra únicamente el Chart Main y ocupa toda el área disponible.
+Los demás Charts se distribuyen en las páginas siguientes, hasta cuatro por
+página; el máximo por pestaña sigue siendo de ocho Charts. Sus ventanas se pueden
+redimensionar y mover, y los controles de página permiten navegar entre ellas.
 
 La carga inicial solicita suficiente historia para calentar la EMA 200 (1.000
 velas). «Cargar 50 velas más» aumenta la consulta hasta el máximo de 1.500 del

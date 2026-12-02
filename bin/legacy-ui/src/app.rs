@@ -45,8 +45,8 @@ struct ChartTab {
 type ChartLayout = Vec<Chart>;
 
 const CHARTS_PER_PAGE: usize = 4;
-const MAX_CHART_PAGES: usize = 2;
-const MAX_CHARTS: usize = CHARTS_PER_PAGE * MAX_CHART_PAGES;
+const MAX_CHART_PAGES: usize = 3;
+const MAX_CHARTS: usize = 8;
 const SOURCE_OPTIONS: [(&str, &str); 1] = [("Binance", "binance")];
 const BINANCE_SYMBOLS: [&str; 4] = ["BTCUSDT", "ETHUSDT", "ADAUSDT", "SOLUSDT"];
 const TIMEFRAME_OPTIONS: [&str; 14] = [
@@ -496,7 +496,7 @@ impl ChartApp {
             if !add_chart_to_layout(&mut tab.charts, chart) {
                 return;
             }
-            tab.active_chart_page = (tab.charts.len() - 1) / CHARTS_PER_PAGE;
+            tab.active_chart_page = chart_page_for_chart_index(tab.charts.len() - 1);
             feed_label(&tab.key)
         };
         self.update_chart_requests(feed_id);
@@ -1136,7 +1136,7 @@ impl eframe::App for ChartApp {
                     default_pos,
                     default_size,
                     min_size,
-                    chart_count > 1,
+                    can_close_chart(&tab.charts, chart),
                 );
                 if closed {
                     action = Some(TabAction::RemoveChart {
@@ -1251,23 +1251,44 @@ fn add_chart_to_layout(chart_layout: &mut ChartLayout, chart: Chart) -> bool {
 }
 
 fn chart_page_count(chart_count: usize) -> usize {
-    chart_count
-        .div_ceil(CHARTS_PER_PAGE)
+    1usize
+        .saturating_add(chart_count.saturating_sub(1).div_ceil(CHARTS_PER_PAGE))
         .clamp(1, MAX_CHART_PAGES)
 }
 
 fn chart_page_range(chart_count: usize, page: usize) -> std::ops::Range<usize> {
-    let start = (page.min(MAX_CHART_PAGES - 1) * CHARTS_PER_PAGE).min(chart_count);
-    start..chart_count.min(start + CHARTS_PER_PAGE)
+    let page = page.min(MAX_CHART_PAGES - 1);
+    let (start, end) = if page == 0 {
+        (0, 1)
+    } else {
+        let start = 1 + (page - 1) * CHARTS_PER_PAGE;
+        (start, start + CHARTS_PER_PAGE)
+    };
+    start.min(chart_count)..end.min(chart_count)
+}
+
+fn chart_page_for_chart_index(index: usize) -> usize {
+    if index == 0 {
+        0
+    } else {
+        1 + (index - 1) / CHARTS_PER_PAGE
+    }
+}
+
+fn can_close_chart(chart_layout: &ChartLayout, chart: Chart) -> bool {
+    chart_layout.len() > 1
+        && !chart_layout
+            .first()
+            .is_some_and(|primary| primary.id == chart.id && primary.kind == ChartKind::Main)
 }
 
 fn remove_chart_from_layout(chart_layout: &mut ChartLayout, chart_id: u64) -> bool {
-    if chart_layout.len() <= 1 {
-        return false;
-    }
     let Some(chart_index) = chart_layout.iter().position(|chart| chart.id == chart_id) else {
         return false;
     };
+    if !can_close_chart(chart_layout, chart_layout[chart_index]) {
+        return false;
+    }
     chart_layout.remove(chart_index);
     true
 }
@@ -1299,9 +1320,9 @@ mod tests {
 
     use super::{
         ChartLayout, MAX_CHART_PAGES, MAX_CHARTS, add_chart_to_layout, bar_close_countdown_seconds,
-        bar_close_timestamp_ms, calculate_stop_loss_prices, chart_page_count, chart_page_range,
-        chart_window_geometry, format_countdown, format_market_price, remove_chart_from_layout,
-        source_label, symbols_for_source,
+        bar_close_timestamp_ms, calculate_stop_loss_prices, can_close_chart, chart_page_count,
+        chart_page_for_chart_index, chart_page_range, chart_window_geometry, format_countdown,
+        format_market_price, remove_chart_from_layout, source_label, symbols_for_source,
     };
     use eframe::egui::{Rect, pos2};
 
@@ -1359,10 +1380,24 @@ mod tests {
             &mut first_tab_charts,
             Chart::new(5, ChartKind::Main)
         ));
-        assert!(remove_chart_from_layout(&mut first_tab_charts, 1));
+        assert!(remove_chart_from_layout(&mut first_tab_charts, 2));
 
-        assert_eq!(ids(&first_tab_charts), [2, 5]);
+        assert_eq!(ids(&first_tab_charts), [1, 5]);
         assert_eq!(ids(&second_tab_charts), [3, 4]);
+    }
+
+    #[test]
+    fn primary_main_chart_cannot_be_closed() {
+        let mut charts = vec![
+            Chart::new(1, ChartKind::Main),
+            Chart::new(2, ChartKind::Adx),
+        ];
+
+        assert!(!can_close_chart(&charts, charts[0]));
+        assert!(can_close_chart(&charts, charts[1]));
+        assert!(!remove_chart_from_layout(&mut charts, 1));
+        assert!(remove_chart_from_layout(&mut charts, 2));
+        assert_eq!(ids(&charts), [1]);
     }
 
     #[test]
@@ -1374,15 +1409,30 @@ mod tests {
     }
 
     #[test]
-    fn chart_pages_hold_four_charts_and_stop_at_two_pages() {
+    fn main_has_page_one_to_itself_and_other_charts_follow_on_later_pages() {
         assert_eq!(chart_page_count(0), 1);
-        assert_eq!(chart_page_count(4), 1);
+        assert_eq!(chart_page_count(1), 1);
+        assert_eq!(chart_page_count(2), 2);
         assert_eq!(chart_page_count(5), 2);
-        assert_eq!(chart_page_count(8), 2);
+        assert_eq!(chart_page_count(6), 3);
+        assert_eq!(chart_page_count(8), 3);
 
-        assert_eq!(chart_page_range(5, 0), 0..4);
-        assert_eq!(chart_page_range(5, 1), 4..5);
-        assert_eq!(chart_page_range(8, 1), 4..8);
+        assert_eq!(chart_page_range(5, 0), 0..1);
+        assert_eq!(chart_page_range(5, 1), 1..5);
+        assert_eq!(chart_page_range(8, 1), 1..5);
+        assert_eq!(chart_page_range(8, 2), 5..8);
+        assert_eq!(chart_page_for_chart_index(0), 0);
+        assert_eq!(chart_page_for_chart_index(1), 1);
+        assert_eq!(chart_page_for_chart_index(5), 2);
+    }
+
+    #[test]
+    fn a_single_chart_window_covers_the_entire_chart_area() {
+        let area = Rect::from_min_max(pos2(20.0, 40.0), pos2(1220.0, 740.0));
+        let (position, size, _) = chart_window_geometry(area, 0, 1);
+
+        assert_eq!(position, area.min);
+        assert_eq!(size, area.size());
     }
 
     #[test]

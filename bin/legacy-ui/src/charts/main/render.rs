@@ -462,16 +462,7 @@ pub fn show(
 }
 
 fn format_live_price(price: f64) -> String {
-    let mut formatted = format!("{price:.10}");
-    if formatted.contains('.') {
-        while formatted.ends_with('0') {
-            formatted.pop();
-        }
-        if formatted.ends_with('.') {
-            formatted.pop();
-        }
-    }
-    formatted
+    format!("{price:.10}")
 }
 
 fn inverted_axis_zoom_factor(delta: f32) -> f32 {
@@ -548,7 +539,14 @@ fn reverse_axis_zoom_drag(
 
 #[cfg(test)]
 mod tests {
-    use super::inverted_axis_zoom_factor;
+    use super::{format_live_price, inverted_axis_zoom_factor};
+
+    #[test]
+    fn live_price_format_keeps_trailing_and_leading_zeroes() {
+        assert_eq!(format_live_price(123.45), "123.4500000000");
+        assert_eq!(format_live_price(0.0000123), "0.0000123000");
+        assert_eq!(format_live_price(0.0), "0.0000000000");
+    }
 
     #[test]
     fn axis_drag_zoom_direction_is_inverted() {
