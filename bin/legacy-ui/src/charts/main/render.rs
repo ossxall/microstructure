@@ -19,6 +19,7 @@ use super::{INITIAL_VISIBLE_BARS, indicators};
 const REVERSAL_BAND: Color32 = Color32::from_rgb(255, 215, 0);
 const REVERSAL_BEAR: Color32 = Color32::from_rgb(255, 0, 0);
 const REVERSAL_RSI: Color32 = Color32::from_rgb(147, 112, 219);
+const VOLUME_BAR: Color32 = Color32::from_gray(128);
 const VOLUME_HEIGHT_FRACTION: f32 = 0.18 * 0.92;
 
 struct VolumeBar {
@@ -105,6 +106,7 @@ pub fn show(
         show_waiting(ui);
         return;
     }
+    let live_bar = bars.last().filter(|bar| !bar.is_final);
 
     let main_indicators = (indicator_snapshot.source_generation <= snapshot.generation)
         .then(|| indicator_snapshot.charts.get(&ChartKind::Main))
@@ -132,6 +134,20 @@ pub fn show(
                     egui::RichText::new(format!("RSI 20 · {rsi:.1}"))
                         .color(REVERSAL_RSI)
                         .small(),
+                );
+            }
+            if let Some(bar) = live_bar {
+                let price_color = if bar.candle.is_bullish() {
+                    LIME
+                } else {
+                    REVERSAL_BEAR
+                };
+                ui.label(
+                    egui::RichText::new(format!("LIVE · {}", format_live_price(bar.candle.close)))
+                        .color(price_color)
+                        .small()
+                        .strong()
+                        .monospace(),
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -217,7 +233,7 @@ pub fn show(
                     .collect(),
                 max_volume,
                 half_bar_width,
-                color: VOLUME,
+                color: VOLUME_BAR.linear_multiply(0.25),
             });
         }
 
@@ -443,6 +459,19 @@ pub fn show(
             }
         }
     });
+}
+
+fn format_live_price(price: f64) -> String {
+    let mut formatted = format!("{price:.10}");
+    if formatted.contains('.') {
+        while formatted.ends_with('0') {
+            formatted.pop();
+        }
+        if formatted.ends_with('.') {
+            formatted.pop();
+        }
+    }
+    formatted
 }
 
 fn inverted_axis_zoom_factor(delta: f32) -> f32 {
