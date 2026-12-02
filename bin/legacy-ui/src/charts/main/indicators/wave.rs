@@ -18,7 +18,6 @@ const SQUEEZE_LENGTH: usize = 100;
 const SQUEEZE_THRESHOLD: f64 = 50.0;
 const ATR_LENGTH: usize = 14;
 
-// These options match the defaults in indicators/wave.pine.
 const USE_EMA_FOR_BB: bool = false;
 const BB_FILTER: bool = false;
 const SQUEEZE_FILTER: bool = false;
