@@ -1,9 +1,11 @@
+import json
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from feed import database, history
+from feed import database, history, rest, websocket
 from feed.config import INTERVAL, SYMBOL
 from feed.history import bucket_start, bucket_end, load_bucket_candle
 from feed.live import LiveHub
@@ -54,6 +56,14 @@ class FeedHistoryTests(unittest.TestCase):
 
     def test_binance_source_interval_is_always_one_minute(self):
         self.assertEqual(INTERVAL, "1m")
+
+    def test_three_day_bucket_uses_binance_epoch_anchor(self):
+        binance_open_time = 1_795_824_000_000  # 2026-11-28 00:00 UTC
+        self.assertEqual(bucket_start(binance_open_time, "3d"), binance_open_time)
+        self.assertEqual(
+            bucket_end(binance_open_time, "3d"),
+            binance_open_time + 3 * 24 * 60 * 60 * 1000,
+        )
 
     def test_aggregates_ohlcv_fields_and_closed_state(self):
         target_start = bucket_start(int(time.time() * 1000) - 30 * 60_000, "5m")
@@ -139,6 +149,131 @@ class FeedHistoryTests(unittest.TestCase):
         self.assertEqual(updated["source_candles"], 3)
         self.assertEqual(updated["volume"], 9)
         self.assertEqual(updated["high"], 118)
+
+    def test_late_provisional_update_cannot_regress_live_aggregate(self):
+        target_start = bucket_start(int(time.time() * 1000) - 30 * 60_000, "5m")
+        for minute in range(2):
+            self.save_minute(
+                target_start + minute * 60_000,
+                open_price=100,
+                high=105,
+                low=95,
+                close=101,
+                volume=2,
+            )
+
+        hub = LiveHub()
+        subscriber = hub.subscribe(SYMBOL, "5m")
+        previous_hub = websocket.LIVE_HUB
+        websocket.LIVE_HUB = hub
+        provisional = {
+            "open_time": target_start + 2 * 60_000,
+            "close_time": target_start + 3 * 60_000 - 1,
+            "open": 101,
+            "high": 110,
+            "low": 95,
+            "close": 102,
+            "volume": 2.0,
+            "quote_volume": 20.0,
+            "trades": 2,
+            "taker_buy_base": 1.0,
+            "taker_buy_quote": 10.0,
+            "is_closed": 0,
+            "source": "websocket",
+        }
+        try:
+            self.assertTrue(websocket._save_and_publish(provisional))
+            subscriber.messages.get_nowait()
+
+            corrected = {
+                **provisional,
+                "high": 120,
+                "volume": 5.0,
+                "quote_volume": 50.0,
+                "is_closed": 1,
+                "source": "rest",
+            }
+            self.assertTrue(database.save_candle(corrected))
+
+            # A delayed WS update must be rejected both by persistence and fan-out.
+            self.assertFalse(websocket._save_and_publish(provisional))
+            self.assertTrue(subscriber.messages.empty())
+
+            next_minute = {
+                **provisional,
+                "open_time": target_start + 3 * 60_000,
+                "close_time": target_start + 4 * 60_000 - 1,
+                "volume": 1.0,
+                "quote_volume": 10.0,
+            }
+            self.assertTrue(websocket._save_and_publish(next_minute))
+            emitted = json.loads(subscriber.messages.get_nowait())["data"]
+            self.assertEqual(emitted["high"], 120)
+            self.assertEqual(emitted["volume"], 10.0)
+        finally:
+            websocket.LIVE_HUB = previous_hub
+            hub.unsubscribe(subscriber)
+
+    def test_closed_history_revision_tracks_auxiliary_field_corrections(self):
+        open_time = bucket_start(int(time.time() * 1000) - 30 * 60_000, "1m")
+        candle = {
+            "open_time": open_time,
+            "close_time": open_time + 59_999,
+            "open": 100.0,
+            "high": 105.0,
+            "low": 95.0,
+            "close": 101.0,
+            "volume": 2.0,
+            "quote_volume": 20.0,
+            "trades": 2,
+            "taker_buy_base": 1.0,
+            "taker_buy_quote": 10.0,
+            "is_closed": 1,
+            "source": "rest",
+        }
+        self.assertTrue(database.save_candle(candle))
+        corrected = {**candle, "quote_volume": 21.0}
+        self.assertTrue(database.save_candle(corrected))
+
+        connection = database.db_connect()
+        try:
+            revision = connection.execute(
+                "SELECT value FROM collector_state WHERE key=?",
+                (database.history_revision_key(SYMBOL, INTERVAL),),
+            ).fetchone()
+        finally:
+            connection.close()
+        self.assertEqual(revision[0], "1")
+
+    def test_unaligned_start_date_rounds_up_to_first_source_minute(self):
+        start_time = 1_790_000_070_000
+        first_candle_time = 1_790_000_100_000
+        self.save_minute(
+            first_candle_time,
+            open_price=100,
+            high=105,
+            low=95,
+            close=101,
+            volume=2,
+        )
+        self.assertIsNone(database.get_first_missing_candle_range(start_time))
+
+    def test_unavailable_prefix_before_symbol_listing_does_not_fail_backfill(self):
+        start_time = 1_790_000_040_000
+        self.save_minute(
+            start_time + 60 * 60_000,
+            open_price=100,
+            high=105,
+            low=95,
+            close=101,
+            volume=2,
+        )
+        with (
+            mock.patch.object(rest, "START_TIME_MS", start_time),
+            mock.patch.object(rest, "_fetch_backfill_range", return_value=0) as fetch,
+        ):
+            self.assertEqual(rest._backfill_historical_gaps(object()), 0)
+        fetch.assert_called_once()
 
 
 if __name__ == "__main__":

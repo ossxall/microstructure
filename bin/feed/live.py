@@ -13,7 +13,6 @@ from .config import INTERVAL_MS, SYMBOL, logger
 from .history import (
     HistoryUnavailable,
     aggregate_live_source,
-    add_source_to_aggregate,
     bucket_start,
     load_bucket_aggregate_before,
     load_history,
@@ -129,7 +128,12 @@ class LiveHub:
                 }
                 self._live_buckets[key] = state
             elif source_open_time > state["source_open_time"]:
-                add_source_to_aggregate(state["base"], state["current"])
+                # Re-read persisted source bars when advancing. REST may have
+                # finalized or corrected the previous candle since the last
+                # WebSocket update.
+                state["base"] = load_bucket_aggregate_before(
+                    SYMBOL, timeframe, source_open_time
+                )
                 state["source_open_time"] = source_open_time
 
             candle = aggregate_live_source(state["base"], timeframe, source_candle)

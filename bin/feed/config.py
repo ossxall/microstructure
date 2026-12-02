@@ -22,6 +22,7 @@ GAP_SCAN_MINUTES = max(10, int(os.getenv("FEED_GAP_SCAN_MINUTES", "1440")))
 
 WS_PING_INTERVAL = max(5, int(os.getenv("FEED_WS_PING_INTERVAL", "20")))
 WS_PING_TIMEOUT = max(1, int(os.getenv("FEED_WS_PING_TIMEOUT", "10")))
+WS_CONNECT_TIMEOUT = max(1.0, float(os.getenv("FEED_WS_CONNECT_TIMEOUT", "10")))
 WS_WATCHDOG_SECONDS = max(15, int(os.getenv("FEED_WS_WATCHDOG_SECONDS", "90")))
 MAX_BACKOFF_SECONDS = max(5, int(os.getenv("FEED_MAX_BACKOFF_SECONDS", "60")))
 # 0 (por defecto) = reintentar indefinidamente.

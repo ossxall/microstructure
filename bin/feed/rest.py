@@ -225,23 +225,40 @@ def _fetch_backfill_range(session, start_ms, end_ms):
 def _backfill_historical_gaps(session):
     """Repara todos los huecos internos y de prefijo, no solo el primero."""
     total = 0
-    missing_range = get_first_missing_candle_range(START_TIME_MS)
+    include_prefix = True
+    first_expected_time = (
+        (START_TIME_MS + INTERVAL_MS - 1) // INTERVAL_MS
+    ) * INTERVAL_MS
+    missing_range = get_first_missing_candle_range(
+        START_TIME_MS, include_prefix=include_prefix
+    )
     while missing_range is not None and not STATE.stop_event.is_set():
         start_ms, end_ms = missing_range
+        is_prefix = include_prefix and start_ms == first_expected_time
         logger.info(
             "Hueco histórico; backfill desde %s UTC hasta %s UTC",
             datetime.fromtimestamp(start_ms / 1000, timezone.utc).isoformat(),
             datetime.fromtimestamp(end_ms / 1000, timezone.utc).isoformat(),
         )
-        total += _fetch_backfill_range(session, start_ms, end_ms)
+        saved = _fetch_backfill_range(session, start_ms, end_ms)
+        total += saved
         if STATE.stop_event.is_set():
             break
 
-        next_missing_range = get_first_missing_candle_range(START_TIME_MS)
-        if (
-            next_missing_range is not None
-            and next_missing_range[0] <= start_ms
-        ):
+        next_missing_range = get_first_missing_candle_range(
+            START_TIME_MS, include_prefix=include_prefix
+        )
+        if next_missing_range == missing_range:
+            if is_prefix and saved == 0:
+                # Binance returns no klines before a symbol's listing time.
+                # Stop retrying that unavailable prefix, but still scan for
+                # internal gaps among the candles that do exist.
+                include_prefix = False
+                next_missing_range = get_first_missing_candle_range(
+                    START_TIME_MS, include_prefix=False
+                )
+                missing_range = next_missing_range
+                continue
             raise RuntimeError(
                 "El backfill no avanzó en el primer hueco histórico "
                 f"({start_ms}, {end_ms})"

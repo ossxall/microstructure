@@ -71,6 +71,7 @@ El instalador permite elegir intérprete con `PYTHON` y la ubicación del entorn
 con `FEED_VENV`.
 
 Configuración principal: `FEED_SYMBOL`, `FEED_DB_PATH`, `FEED_START_DATE`,
-`FEED_STATUS_HOST` y `FEED_STATUS_PORT`. El host por defecto solo acepta
-conexiones locales; antes de exponerlo en red, limita el acceso mediante la
-configuración de red correspondiente.
+`FEED_STATUS_HOST` y `FEED_STATUS_PORT`. `FEED_WS_CONNECT_TIMEOUT` controla el
+timeout de conexión WebSocket (por defecto, 10 segundos). El host por defecto
+solo acepta conexiones locales; antes de exponerlo en red, limita el acceso
+mediante la configuración de red correspondiente.

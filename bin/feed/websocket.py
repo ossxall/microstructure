@@ -13,6 +13,7 @@ from .config import (
     MAX_BACKOFF_SECONDS,
     SYMBOL,
     WS_BASE_URL,
+    WS_CONNECT_TIMEOUT,
     WS_MAX_RECOVERY_SECONDS,
     WS_PING_INTERVAL,
     WS_PING_TIMEOUT,
@@ -24,6 +25,27 @@ from .config import (
 from .database import save_candle, set_state
 from .live import LIVE_HUB
 from .state import STATE
+
+
+def _connection_was_stable(opened_at, ended_at, last_message_at):
+    """Only an open socket that received data can reset the recovery window."""
+    return (
+        opened_at > 0
+        and ended_at >= opened_at
+        and ended_at - opened_at >= WS_STABLE_SECONDS
+        and last_message_at >= opened_at + WS_STABLE_SECONDS
+        and ended_at - last_message_at <= WS_WATCHDOG_SECONDS
+    )
+
+
+def _save_and_publish(candle):
+    # Keep REST writers from finalizing this candle between persistence and
+    # publication. save_candle uses the same reentrant lock.
+    with STATE.db_lock:
+        if not save_candle(candle):
+            return False
+        LIVE_HUB.publish_source_update(candle)
+        return True
 
 
 def ws_url():
@@ -57,8 +79,7 @@ def on_message(ws, message):
             is_closed=kline.get("x", False),
             source="websocket",
         )
-        save_candle(candle)
-        LIVE_HUB.publish_source_update(candle)
+        _save_and_publish(candle)
         if candle["is_closed"]:
             logger.info(
                 "Vela cerrada %s %s close=%s",
@@ -73,6 +94,9 @@ def on_message(ws, message):
 
 
 def on_open(ws):
+    socket = getattr(ws, "sock", None)
+    if socket is not None:
+        socket.settimeout(None)
     STATE.ws_opened_monotonic = time.monotonic()
     STATE.last_ws_message_monotonic = STATE.ws_opened_monotonic
     STATE.last_ws_message_utc = utc_iso()
@@ -130,6 +154,8 @@ def run_websocket_forever():
     """
     backoff = 1
     recovery_started = time.monotonic()
+    previous_socket_timeout = websocket.getdefaulttimeout()
+    websocket.setdefaulttimeout(WS_CONNECT_TIMEOUT)
     STATE.threads["watchdog"] = threading.Thread(
         target=watchdog_worker, name="watchdog", daemon=True
     )
@@ -145,7 +171,8 @@ def run_websocket_forever():
             )
             with STATE.ws_lock:
                 STATE.active_ws = ws
-            connection_started = time.monotonic()
+            STATE.ws_opened_monotonic = 0.0
+            opened_at = 0.0
             try:
                 ws.run_forever(
                     ping_interval=WS_PING_INTERVAL, ping_timeout=WS_PING_TIMEOUT
@@ -153,6 +180,7 @@ def run_websocket_forever():
             except Exception:  # noqa: BLE001 - reconexión tras fallo de librería
                 logger.exception("Excepción en WebSocket")
             finally:
+                opened_at = STATE.ws_opened_monotonic
                 STATE.ws_connected.clear()
                 with STATE.ws_lock:
                     if STATE.active_ws is ws:
@@ -163,9 +191,13 @@ def run_websocket_forever():
                     logger.debug("Error secundario cerrando WebSocket", exc_info=True)
             if STATE.stop_event.is_set():
                 break
-            connection_duration = time.monotonic() - connection_started
-            if connection_duration >= WS_STABLE_SECONDS:
-                recovery_started = time.monotonic()
+            connection_ended = time.monotonic()
+            if _connection_was_stable(
+                opened_at,
+                connection_ended,
+                STATE.last_ws_message_monotonic,
+            ):
+                recovery_started = connection_ended
                 backoff = 1
             failed_for = time.monotonic() - recovery_started
             if WS_MAX_RECOVERY_SECONDS > 0 and failed_for >= WS_MAX_RECOVERY_SECONDS:
@@ -196,4 +228,5 @@ def run_websocket_forever():
             except Exception:  # noqa: BLE001 - cierre best-effort
                 logger.debug("Error cerrando WebSocket al parar", exc_info=True)
         STATE.threads["watchdog"].join(timeout=5)
+        websocket.setdefaulttimeout(previous_socket_timeout)
     return True

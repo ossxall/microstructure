@@ -247,8 +247,11 @@ def get_latest_open_time():
             conn.close()
 
 
-def get_first_missing_candle_range(start_time_ms):
-    """Devuelve el primer rango de velas ausente desde la fecha configurada."""
+def get_first_missing_candle_range(start_time_ms, *, include_prefix=True):
+    """Devuelve el primer rango ausente desde el primer minuto configurado."""
+    first_expected_time = (
+        (int(start_time_ms) + INTERVAL_MS - 1) // INTERVAL_MS
+    ) * INTERVAL_MS
     with STATE.db_lock:
         conn = db_connect()
         try:
@@ -258,12 +261,12 @@ def get_first_missing_candle_range(start_time_ms):
                 FROM candles
                 WHERE symbol=? AND interval=? AND open_time >= ?
                 """,
-                (SYMBOL, INTERVAL, start_time_ms),
+                (SYMBOL, INTERVAL, first_expected_time),
             ).fetchone()[0]
             if first is None:
                 return None
-            if first > start_time_ms:
-                return start_time_ms, first - INTERVAL_MS
+            if include_prefix and first > first_expected_time:
+                return first_expected_time, first - INTERVAL_MS
 
             gap = conn.execute(
                 """
@@ -279,7 +282,7 @@ def get_first_missing_candle_range(start_time_ms):
                 ORDER BY open_time
                 LIMIT 1
                 """,
-                (SYMBOL, INTERVAL, start_time_ms, INTERVAL_MS),
+                (SYMBOL, INTERVAL, first_expected_time, INTERVAL_MS),
             ).fetchone()
             if gap is None:
                 return None
@@ -380,7 +383,10 @@ def save_candle(candle):
             incoming_closed = bool(candle["is_closed"])
             existing = conn.execute(
                 """
-                SELECT open, high, low, close, volume, is_closed
+                SELECT
+                    close_time, open, high, low, close, volume,
+                    quote_volume, trades, taker_buy_base, taker_buy_quote,
+                    is_closed
                 FROM candles
                 WHERE symbol=? AND interval=? AND open_time=?
                 """,
@@ -397,14 +403,23 @@ def save_candle(candle):
 
             historical_change = False
             if incoming_closed:
-                incoming_ohlcv = tuple(
-                    float(candle[column])
-                    for column in ("open", "high", "low", "close", "volume")
-                )
-                if existing is not None and bool(existing[5]):
-                    historical_change = incoming_ohlcv != tuple(
-                        float(value) for value in existing[:5]
+                incoming_values = tuple(
+                    candle[column]
+                    for column in (
+                        "close_time",
+                        "open",
+                        "high",
+                        "low",
+                        "close",
+                        "volume",
+                        "quote_volume",
+                        "trades",
+                        "taker_buy_base",
+                        "taker_buy_quote",
                     )
+                )
+                if existing is not None and bool(existing[10]):
+                    historical_change = incoming_values != tuple(existing[:10])
                 elif (
                     latest_closed is not None
                     and open_time < int(latest_closed)
@@ -413,7 +428,7 @@ def save_candle(candle):
                     # que ya puede haber usado el baseline live.
                     historical_change = True
 
-            conn.execute(
+            cursor = conn.execute(
                 """
                 INSERT INTO candles (
                     symbol, interval, open_time, close_time,
@@ -483,5 +498,6 @@ def save_candle(candle):
                     (key, str(revision + 1), utc_iso()),
                 )
             conn.commit()
+            return cursor.rowcount > 0
         finally:
             conn.close()

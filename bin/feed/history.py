@@ -12,6 +12,7 @@ DAY_MS = 86_400_000
 WEEK_MS = 7 * DAY_MS
 MINUTE_MS = 60_000
 WEEK_ANCHOR_MS = 4 * DAY_MS  # Binance weekly candles open on Monday 00:00 UTC.
+THREE_DAY_ANCHOR_MS = 1_483_228_800_000  # 2017-01-01 00:00:00 UTC.
 
 SUPPORTED_TIMEFRAMES = {
     "1m",
@@ -113,6 +114,11 @@ def bucket_start(open_time_ms, timeframe):
         return (
             (open_time_ms - WEEK_ANCHOR_MS) // duration * duration
             + WEEK_ANCHOR_MS
+        )
+    if timeframe == "3d":
+        return (
+            (open_time_ms - THREE_DAY_ANCHOR_MS) // duration * duration
+            + THREE_DAY_ANCHOR_MS
         )
     return open_time_ms // duration * duration
 
