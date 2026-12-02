@@ -306,6 +306,9 @@ class _StatusHTTPServer(ThreadingHTTPServer):
 
 class _StatusHandler(BaseHTTPRequestHandler):
     server_version = "binance-feed/1.0"
+    # WebSocket upgrades require an HTTP/1.1 response. The base handler defaults
+    # to HTTP/1.0, which makes compliant WebSocket clients reject the handshake.
+    protocol_version = "HTTP/1.1"
 
     def setup(self):
         self.request.settimeout(STATUS_REQUEST_TIMEOUT)

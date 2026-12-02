@@ -2,6 +2,7 @@ import json
 import tempfile
 import time
 import unittest
+from io import BytesIO
 from pathlib import Path
 from unittest import mock
 
@@ -63,6 +64,21 @@ class FeedHistoryTests(unittest.TestCase):
 
     def test_binance_source_interval_is_always_one_minute(self):
         self.assertEqual(INTERVAL, "1m")
+
+    def test_websocket_upgrade_response_uses_http_11(self):
+        handler = object.__new__(status._StatusHandler)
+        handler.wfile = BytesIO()
+        handler.requestline = "GET /live/feed/ws HTTP/1.1"
+        handler.request_version = "HTTP/1.1"
+        handler.client_address = ("127.0.0.1", 12345)
+
+        handler.send_response(101, "Switching Protocols")
+        handler.send_header("Upgrade", "websocket")
+        handler.send_header("Connection", "Upgrade")
+        handler.end_headers()
+
+        response_line = handler.wfile.getvalue().split(b"\r\n", 1)[0]
+        self.assertEqual(response_line, b"HTTP/1.1 101 Switching Protocols")
 
     def test_source_parameter_is_supported_by_history_and_websocket_routes(self):
         self.assertEqual(validate_source("BINANCE"), "binance")
