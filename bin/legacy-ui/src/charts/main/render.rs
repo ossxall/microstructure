@@ -1,14 +1,12 @@
 use eframe::egui::{self, Color32, Stroke};
-use egui_plot::{Axis, HPlacement, Line, Plot, PlotMemory, PlotPoint, PlotPoints, Polygon, Text};
+use egui_plot::{Axis, HPlacement, Line, Plot, PlotMemory, PlotPoints, Polygon};
 
 use crate::{
     app_log::AppLogger,
     charts::shared::{self, show_waiting},
     charts::{ChartIndicatorData, ChartKind, IndicatorSnapshot},
     market::ChartSnapshot,
-    theme::{
-        EMA_55, EMA_200, GRID, LIME, PROFILE_BEARISH, PROFILE_BULLISH, PROFILE_NEUTRAL, VOLUME,
-    },
+    theme::{EMA_55, EMA_200, GRID, LIME, VOLUME},
 };
 
 use super::{INITIAL_VISIBLE_BARS, indicators};
@@ -23,7 +21,7 @@ pub fn show(
     indicator_snapshot: &IndicatorSnapshot,
     logger: &AppLogger,
 ) {
-    let bars = &snapshot.full_bars;
+    let bars = &snapshot.bars;
     if bars.is_empty() {
         show_waiting(ui);
         return;
@@ -35,11 +33,6 @@ pub fn show(
             ui.label(egui::RichText::new("VOL").color(VOLUME).small().strong());
             ui.label(egui::RichText::new("EMA 55").color(EMA_55).small());
             ui.label(egui::RichText::new("EMA 200").color(EMA_200).small());
-            ui.label(
-                egui::RichText::new("DELTA PROFILE · 15m")
-                    .color(PROFILE_BULLISH)
-                    .small(),
-            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.button("Ajustar vista")
                     .on_hover_text("Mostrar todo el historial cargado y ajustar la escala")
@@ -190,8 +183,9 @@ pub fn show(
         // Keep the last completed indicator snapshot visible while the worker
         // calculates the newer market generation. Hiding these overlays during
         // that interval makes the chart flicker on every live update.
-        if let Some(ChartIndicatorData::Main(main_indicators)) =
-            indicator_snapshot.charts.get(&ChartKind::Main)
+        if indicator_snapshot.source_generation <= snapshot.generation
+            && let Some(ChartIndicatorData::Main(main_indicators)) =
+                indicator_snapshot.charts.get(&ChartKind::Main)
         {
             for (period, color, source_points) in [
                 (
@@ -218,122 +212,8 @@ pub fn show(
                         .allow_hover(false),
                 );
             }
-
-            draw_delta_profile(
-                plot_ui,
-                main_indicators.delta_profile.as_ref(),
-                main_indicators.delta_profile_tick_size,
-                &x_bounds,
-                *bounds.range_y().start(),
-                *bounds.range_y().end(),
-                chart_id,
-            );
         }
     });
-}
-
-fn draw_delta_profile(
-    plot_ui: &mut egui_plot::PlotUi<'_>,
-    levels: &[crate::charts::DeltaProfileLevel],
-    tick_size: f64,
-    x_bounds: &std::ops::RangeInclusive<f64>,
-    price_min: f64,
-    price_max: f64,
-    chart_id: u64,
-) {
-    if levels.is_empty() || !tick_size.is_finite() || tick_size <= 0.0 {
-        return;
-    }
-
-    let x_min = *x_bounds.start();
-    let x_max = *x_bounds.end();
-    let x_range = x_max - x_min;
-    if !x_range.is_finite() || x_range <= 0.0 {
-        return;
-    }
-
-    let visible_levels = levels
-        .iter()
-        .filter(|level| {
-            level.price >= price_min - tick_size && level.price <= price_max + tick_size
-        })
-        .collect::<Vec<_>>();
-    let max_volume = visible_levels
-        .iter()
-        .map(|level| level.buy_volume + level.sell_volume)
-        .fold(0.0, f64::max);
-    if visible_levels.is_empty() || !max_volume.is_finite() || max_volume <= 0.0 {
-        return;
-    }
-
-    // Keep the profile fixed to the chart's right edge, using a narrow strip
-    // of the visible time range so it stays aligned while zooming and panning.
-    let profile_width = x_range * 0.2;
-    let right = x_max - x_range * 0.015;
-    let half_height = tick_size * 0.39;
-
-    for (index, level) in visible_levels.into_iter().enumerate() {
-        let total_volume = level.buy_volume + level.sell_volume;
-        if !total_volume.is_finite() || total_volume <= 0.0 {
-            continue;
-        }
-        let width = profile_width * (total_volume / max_volume).clamp(0.0, 1.0);
-        let color = if level.buy_volume > level.sell_volume {
-            PROFILE_BULLISH
-        } else if level.sell_volume > level.buy_volume {
-            PROFILE_BEARISH
-        } else {
-            PROFILE_NEUTRAL
-        };
-        let color = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 190);
-        let price_low = level.price - half_height;
-        let price_high = level.price + half_height;
-        plot_ui.polygon(
-            Polygon::new(
-                format!("delta-profile-{chart_id}-{index}"),
-                vec![
-                    [right - width, price_low],
-                    [right, price_low],
-                    [right, price_high],
-                    [right - width, price_high],
-                ],
-            )
-            .fill_color(color)
-            .stroke(Stroke::NONE)
-            .allow_hover(false),
-        );
-        plot_ui.text(
-            Text::new(
-                format!("delta-profile-value-{chart_id}-{index}"),
-                PlotPoint::new(right - width / 2.0, level.price),
-                format_delta(level.buy_volume - level.sell_volume),
-            )
-            .color(Color32::WHITE)
-            .allow_hover(false),
-        );
-    }
-}
-
-fn format_delta(delta: f64) -> String {
-    if !delta.is_finite() {
-        return "—".to_owned();
-    }
-    if delta == 0.0 {
-        return "0.000".to_owned();
-    }
-
-    let rounded = format!("{:.3}", delta.abs());
-    let (integer, fraction) = rounded.split_once('.').unwrap_or((&rounded, "000"));
-    let mut grouped_integer = String::with_capacity(integer.len() + integer.len() / 3);
-    for (index, digit) in integer.chars().rev().enumerate() {
-        if index > 0 && index % 3 == 0 {
-            grouped_integer.push(',');
-        }
-        grouped_integer.push(digit);
-    }
-    let grouped_integer = grouped_integer.chars().rev().collect::<String>();
-    let sign = if delta > 0.0 { "+" } else { "−" };
-    format!("{sign}{grouped_integer}.{fraction}")
 }
 
 fn inverted_axis_zoom_factor(delta: f32) -> f32 {
@@ -410,26 +290,11 @@ fn reverse_axis_zoom_drag(
 
 #[cfg(test)]
 mod tests {
-    use super::{format_delta, inverted_axis_zoom_factor};
+    use super::inverted_axis_zoom_factor;
 
     #[test]
     fn axis_drag_zoom_direction_is_inverted() {
         assert!(inverted_axis_zoom_factor(10.0) < 1.0);
         assert!(inverted_axis_zoom_factor(-10.0) > 1.0);
-    }
-
-    #[test]
-    fn delta_labels_keep_the_sign_and_show_trailing_zeroes() {
-        assert_eq!(format_delta(12.5), "+12.500");
-        assert_eq!(format_delta(-3.125), "−3.125");
-        assert_eq!(format_delta(0.0), "0.000");
-    }
-
-    #[test]
-    fn delta_labels_group_thousands_and_show_three_fraction_digits() {
-        assert_eq!(format_delta(1_234_567.8914), "+1,234,567.891");
-        assert_eq!(format_delta(-1_000.0), "−1,000.000");
-        assert_eq!(format_delta(0.0004), "+0.000");
-        assert_eq!(format_delta(f64::INFINITY), "—");
     }
 }

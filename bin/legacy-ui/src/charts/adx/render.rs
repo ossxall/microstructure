@@ -55,8 +55,13 @@ pub fn show(
         .unwrap_or_default();
     show_settings(ui, &mut settings, settings_id, chart_id, feed, logger);
 
-    let bars = &snapshot.full_bars;
+    let bars = &snapshot.bars;
     if bars.is_empty() {
+        show_waiting(ui);
+        return;
+    }
+
+    if indicator_snapshot.source_generation > snapshot.generation {
         show_waiting(ui);
         return;
     }

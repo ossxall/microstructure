@@ -11,7 +11,7 @@ use std::{
 
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use serde_json::{json, value::RawValue};
+use serde_json::value::RawValue;
 use tokio::{
     runtime::{Builder, Runtime},
     sync::{
@@ -26,11 +26,11 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use crate::{
     app_log::AppLogger,
-    market::{CalculationInput, FeedKey, FeedStatus},
+    market::{CalculationInput, FeedKey, FeedStatus, MAX_HISTORY_LIMIT},
 };
 
-const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:3001/api/market";
-const HISTORY_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_FEED_URL: &str = "http://127.0.0.1:8788";
+const HISTORY_TIMEOUT: Duration = Duration::from_secs(30);
 const RECONNECT_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize)]
@@ -43,10 +43,10 @@ struct WsEnvelope<'a> {
     symbol: Option<&'a str>,
     #[serde(borrow)]
     timeframe: Option<&'a str>,
-    #[serde(rename = "data", borrow)]
-    _data: Option<&'a RawValue>,
     #[serde(borrow)]
-    message: Option<&'a str>,
+    data: Option<&'a RawValue>,
+    #[serde(borrow)]
+    error: Option<&'a str>,
 }
 
 pub enum NetworkCommand {
@@ -71,7 +71,6 @@ pub enum NetworkCommand {
 }
 
 pub struct NetworkRuntime {
-    // Keeping the runtime alive keeps the network manager and feed tasks alive.
     _runtime: Runtime,
     pub sender: UnboundedSender<NetworkCommand>,
 }
@@ -80,7 +79,7 @@ impl NetworkRuntime {
     pub fn new(logger: AppLogger) -> Self {
         let runtime = Builder::new_multi_thread()
             .worker_threads(2)
-            .thread_name("native-ui-network")
+            .thread_name("legacy-ui-network")
             .enable_all()
             .build()
             .expect("failed to create Tokio runtime");
@@ -89,12 +88,11 @@ impl NetworkRuntime {
         logger.info(
             None,
             format!(
-                "Endpoints configurados: HTTP {} · WebSocket {}",
+                "Endpoints de bin/feed: history {} · WebSocket {}",
                 endpoints.history_url, endpoints.websocket_url
             ),
         );
         runtime.spawn(network_manager(receiver, endpoints, logger));
-
         Self {
             _runtime: runtime,
             sender,
@@ -110,11 +108,11 @@ struct Endpoints {
 
 impl Endpoints {
     fn from_env() -> Self {
-        let server_url =
-            env::var("NATIVE_UI_SERVER_URL").unwrap_or_else(|_| DEFAULT_SERVER_URL.to_string());
-        let base_url = server_url.trim_end_matches('/');
-        let history_url = format!("{base_url}/get-history");
-        let websocket_url = env::var("NATIVE_UI_WEBSOCKET_URL").unwrap_or_else(|_| {
+        let base_url =
+            env::var("LEGACY_UI_FEED_URL").unwrap_or_else(|_| DEFAULT_FEED_URL.to_string());
+        let base_url = base_url.trim_end_matches('/');
+        let history_url = format!("{base_url}/live/feed/klines");
+        let websocket_url = env::var("LEGACY_UI_FEED_WEBSOCKET_URL").unwrap_or_else(|_| {
             let websocket_base = if let Some(rest) = base_url.strip_prefix("https://") {
                 format!("wss://{rest}")
             } else if let Some(rest) = base_url.strip_prefix("http://") {
@@ -122,9 +120,8 @@ impl Endpoints {
             } else {
                 base_url.to_string()
             };
-            format!("{websocket_base}/ws")
+            format!("{websocket_base}/live/feed/ws")
         });
-
         Self {
             history_url,
             websocket_url,
@@ -174,14 +171,13 @@ async fn network_manager(
                 calculation_tx,
             } => {
                 close_feed(&mut feeds, feed_id).await;
-                let history_tasks = Arc::new(Mutex::new(Vec::new()));
                 let mut feed = FeedSession {
                     key,
                     calculation_tx,
                     cancel_tx: None,
                     task: None,
-                    history_limit: Arc::new(AtomicU64::new(history_limit)),
-                    history_tasks,
+                    history_limit: Arc::new(AtomicU64::new(history_limit.min(MAX_HISTORY_LIMIT))),
+                    history_tasks: Arc::new(Mutex::new(Vec::new())),
                 };
                 if subscribe_live {
                     start_live_subscription(
@@ -195,6 +191,7 @@ async fn network_manager(
                 if let Some(limit) = pending_history.remove(&feed_id)
                     && let Some(feed) = feeds.get_mut(&feed_id)
                 {
+                    let limit = limit.min(MAX_HISTORY_LIMIT);
                     feed.history_limit.fetch_max(limit, Ordering::Relaxed);
                     let task = spawn_history_request(
                         client.clone(),
@@ -211,6 +208,7 @@ async fn network_manager(
                 feed_id,
                 history_limit,
             } => {
+                let history_limit = history_limit.clamp(1, MAX_HISTORY_LIMIT);
                 if let Some(feed) = feeds.get_mut(&feed_id) {
                     feed.history_limit
                         .fetch_max(history_limit, Ordering::Relaxed);
@@ -307,22 +305,18 @@ fn spawn_history_request(
 ) -> JoinHandle<()> {
     logger.info(
         Some(feed_label(&key)),
-        format!("Solicitando history completo (limit={history_limit})"),
+        format!("Solicitando history OHLCV (limit={history_limit})"),
     );
     tokio::spawn(async move {
-        let body = json!({
-            "source": key.source,
-            "symbol": key.symbol,
-            "timeframe": key.timeframe,
-            "limit": history_limit,
-            // The wire contract is deliberately complete: retain raw_ticks and
-            // every other Bar attribute for Charts that need them.
-            "include_raw_ticks": true
-        });
-
+        let limit = history_limit.to_string();
         let response = client
-            .post(history_url)
-            .json(&body)
+            .get(history_url)
+            .query(&[
+                ("source", key.source.as_str()),
+                ("symbol", key.symbol.as_str()),
+                ("timeframe", key.timeframe.as_str()),
+                ("limit", limit.as_str()),
+            ])
             .send()
             .await
             .and_then(reqwest::Response::error_for_status);
@@ -331,18 +325,18 @@ fn spawn_history_request(
                 Ok(bytes) => {
                     logger.info(
                         Some(feed_label(&key)),
-                        format!("History recibido: {} bytes", bytes.len()),
+                        format!("History OHLCV recibido: {} bytes", bytes.len()),
                     );
                     Ok(bytes)
                 }
                 Err(error) => {
-                    let message = format!("No se pudo leer el histórico: {error}");
+                    let message = format!("No se pudo leer el histórico OHLCV: {error}");
                     logger.error(Some(feed_label(&key)), message.clone());
                     Err(message)
                 }
             },
             Err(error) => {
-                let message = format!("No se pudo solicitar el histórico: {error}");
+                let message = format!("No se pudo solicitar el histórico OHLCV: {error}");
                 logger.error(Some(feed_label(&key)), message.clone());
                 Err(message)
             }
@@ -375,15 +369,18 @@ async fn run_feed_session(context: FeedTaskContext) {
         logger,
         mut cancel,
     } = context;
-    let mut has_subscribed = false;
+    let mut has_connected = false;
 
-    logger.info(Some(feed_label(&key)), "Conectando WebSocket");
+    logger.info(
+        Some(feed_label(&key)),
+        "Conectando al WebSocket de bin/feed",
+    );
     loop {
         send_status(&calculation_tx, &logger, &key, FeedStatus::Connecting);
-
+        let websocket_url = feed_websocket_url(&endpoints.websocket_url, &key);
         let connection = tokio::select! {
             _ = &mut cancel => return,
-            connection = connect_async(&endpoints.websocket_url) => connection,
+            connection = connect_async(&websocket_url) => connection,
         };
         let (mut socket, _) = match connection {
             Ok(connection) => connection,
@@ -401,27 +398,19 @@ async fn run_feed_session(context: FeedTaskContext) {
             }
         };
 
-        let subscribe = json!({
-            "action": "subscribe",
-            "source": key.source,
-            "symbol": key.symbol,
-            "timeframe": key.timeframe
-        });
-        if let Err(error) = socket
-            .send(Message::Text(subscribe.to_string().into()))
-            .await
-        {
-            send_status(
-                &calculation_tx,
-                &logger,
-                &key,
-                FeedStatus::Error(format!("No se pudo suscribir: {error}")),
+        send_status(&calculation_tx, &logger, &key, FeedStatus::Live);
+        if has_connected {
+            let task = spawn_history_request(
+                client.clone(),
+                endpoints.history_url.clone(),
+                key.clone(),
+                history_limit.load(Ordering::Relaxed),
+                calculation_tx.clone(),
+                logger.clone(),
             );
-            if wait_or_cancel(&mut cancel, RECONNECT_DELAY).await {
-                return;
-            }
-            continue;
+            register_history_task(&history_tasks, task).await;
         }
+        has_connected = true;
 
         let mut connection_ended = false;
         while !connection_ended {
@@ -431,58 +420,26 @@ async fn run_feed_session(context: FeedTaskContext) {
                     match message {
                         Some(Ok(Message::Text(text))) => {
                             match serde_json::from_str::<WsEnvelope<'_>>(text.as_ref()) {
-                                Ok(envelope) if envelope.message_type == Some("subscribed") => {
-                                    if subscription_matches(&envelope, &key) {
-                                        send_status(
-                                            &calculation_tx,
-                                            &logger,
-                                            &key,
-                                            FeedStatus::Live,
-                                        );
-                                        if has_subscribed {
-                                            // Reconcile finalized Bars after reconnect. The
-                                            // calculation worker merges this with live data.
-                                            let task = spawn_history_request(
-                                                client.clone(),
-                                                endpoints.history_url.clone(),
-                                                key.clone(),
-                                                history_limit.load(Ordering::Relaxed),
-                                                calculation_tx.clone(),
-                                                logger.clone(),
-                                            );
-                                            register_history_task(&history_tasks, task).await;
-                                        }
-                                        has_subscribed = true;
-                                    }
-                                }
                                 Ok(envelope) if envelope.message_type == Some("error") => {
+                                    let message = envelope.error.unwrap_or("Error enviado por bin/feed").to_owned();
                                     send_status(
                                         &calculation_tx,
                                         &logger,
                                         &key,
-                                        FeedStatus::Error(
-                                            envelope
-                                                .message
-                                                .unwrap_or("El servidor rechazó la suscripción")
-                                                .to_string(),
-                                        ),
+                                        FeedStatus::Error(message),
                                     );
+                                    let _ = calculation_tx.send(CalculationInput::Live(text.to_string()));
                                 }
-                                Ok(envelope) => {
-                                    if event_matches(&envelope, &key) {
-                                        let _ = calculation_tx.send(CalculationInput::Live(
-                                            text.to_string(),
-                                        ));
-                                    }
+                                Ok(envelope) if live_event_matches(&envelope, &key) => {
+                                    let _ = calculation_tx.send(CalculationInput::Live(text.to_string()));
                                 }
+                                Ok(_) => {}
                                 Err(error) => {
                                     send_status(
                                         &calculation_tx,
                                         &logger,
                                         &key,
-                                        FeedStatus::Error(format!(
-                                            "Mensaje WebSocket inválido: {error}"
-                                        )),
+                                        FeedStatus::Error(format!("Mensaje WebSocket inválido: {error}")),
                                     );
                                 }
                             }
@@ -515,18 +472,36 @@ async fn run_feed_session(context: FeedTaskContext) {
     }
 }
 
-fn subscription_matches(envelope: &WsEnvelope<'_>, key: &FeedKey) -> bool {
-    envelope.source == Some(&key.source)
-        && envelope.symbol == Some(&key.symbol)
-        && envelope.timeframe == Some(&key.timeframe)
+fn feed_websocket_url(base_url: &str, key: &FeedKey) -> String {
+    let separator = if base_url.contains('?') { '&' } else { '?' };
+    format!(
+        "{base_url}{separator}symbol={}&timeframe={}&source={}",
+        query_encode(&key.symbol),
+        query_encode(&key.timeframe),
+        query_encode(&key.source),
+    )
 }
 
-fn event_matches(envelope: &WsEnvelope<'_>, key: &FeedKey) -> bool {
-    envelope.source.is_none_or(|source| source == key.source)
+fn query_encode(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+fn live_event_matches(envelope: &WsEnvelope<'_>, key: &FeedKey) -> bool {
+    matches!(envelope.message_type, Some("snapshot" | "candle"))
+        && envelope.source.is_none_or(|source| source == key.source)
         && envelope.symbol.is_none_or(|symbol| symbol == key.symbol)
         && envelope
             .timeframe
             .is_none_or(|timeframe| timeframe == key.timeframe)
+        && envelope.data.is_some()
 }
 
 fn send_status(
@@ -537,9 +512,8 @@ fn send_status(
 ) {
     let feed = Some(feed_label(key));
     match &status {
-        FeedStatus::Loading => {}
-        FeedStatus::Connecting => {}
-        FeedStatus::Live => logger.info(feed, "WebSocket suscrito; feed live activo"),
+        FeedStatus::Loading | FeedStatus::Connecting => {}
+        FeedStatus::Live => logger.info(feed, "WebSocket conectado; feed live activo"),
         FeedStatus::Disconnected => logger.warning(feed, "WebSocket desconectado; reintentando"),
         FeedStatus::Error(error) => logger.error(feed, error.clone()),
     }
@@ -559,40 +533,37 @@ async fn wait_or_cancel(cancel: &mut oneshot::Receiver<()>, duration: Duration) 
 
 #[cfg(test)]
 mod tests {
-    use super::{FeedKey, WsEnvelope, event_matches, subscription_matches};
+    use super::{FeedKey, WsEnvelope, feed_websocket_url, live_event_matches};
+
+    fn test_key() -> FeedKey {
+        FeedKey {
+            source: "binance".to_owned(),
+            symbol: "BTCUSDT".to_owned(),
+            timeframe: "1m".to_owned(),
+        }
+    }
 
     #[test]
-    fn live_envelope_is_routed_without_materializing_or_dropping_bar_fields() {
-        let text = r#"{
-            "event_id":"binance/BTCUSDT/1m/0:live:2:123",
-            "event_type":"bar.1m",
-            "timestamp":"60000",
-            "source":"binance",
-            "symbol":"BTCUSDT",
-            "timeframe":"1m",
-            "revision":"1",
-            "is_final":false,
-            "data":{
-                "timestamp":"60000",
-                "price":{"open":"10000"},
-                "footprint":{"levels":[{"price":"10000"}]},
-                "raw_ticks":[{"id":"trade-1"}]
-            }
-        }"#;
-        let key = FeedKey {
-            source: "binance".to_string(),
-            symbol: "BTCUSDT".to_string(),
-            timeframe: "1m".to_string(),
-        };
-        let envelope = serde_json::from_str::<WsEnvelope<'_>>(text).unwrap();
+    fn routes_bin_feed_snapshot_and_candle_messages_for_the_configured_feed() {
+        for message_type in ["snapshot", "candle"] {
+            let text = format!(
+                r#"{{"type":"{message_type}","source":"binance","symbol":"BTCUSDT","timeframe":"1m","data":{{"open_time":60000,"open":100,"high":102,"low":99,"close":101,"volume":4,"is_closed":false}}}}"#
+            );
+            let envelope = serde_json::from_str::<WsEnvelope<'_>>(&text).unwrap();
+            assert!(live_event_matches(&envelope, &test_key()));
+            assert!(envelope.data.unwrap().get().contains("open_time"));
+        }
+    }
 
-        assert!(event_matches(&envelope, &key));
-        assert!(envelope._data.unwrap().get().contains("\"raw_ticks\""));
-
-        let acknowledgement = serde_json::from_str::<WsEnvelope<'_>>(
-            r#"{"type":"subscribed","source":"binance","symbol":"BTCUSDT","timeframe":"1m"}"#,
-        )
-        .unwrap();
-        assert!(subscription_matches(&acknowledgement, &key));
+    #[test]
+    fn builds_feed_history_websocket_url_with_query_parameters() {
+        let url = feed_websocket_url("ws://127.0.0.1:8788/live/feed/ws", &test_key());
+        assert_eq!(
+            url,
+            "ws://127.0.0.1:8788/live/feed/ws?symbol=BTCUSDT&timeframe=1m&source=binance"
+        );
+        let mut key = test_key();
+        key.symbol = "BTC/USDT".to_owned();
+        assert!(feed_websocket_url("ws://localhost/ws", &key).contains("symbol=BTC%2FUSDT"));
     }
 }

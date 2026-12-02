@@ -3,7 +3,7 @@ mod render;
 
 use crate::{
     charts::MainIndicatorData,
-    market::{BarFields, ChartDataRequest, ChartSnapshot},
+    market::{ChartDataRequest, ChartSnapshot},
 };
 
 const INITIAL_VISIBLE_BARS: usize = 200;
@@ -14,19 +14,13 @@ pub(super) const MENU_LABEL: &str = "Main";
 
 pub(super) use render::show;
 
-pub(super) fn calculate_indicators(snapshot: &ChartSnapshot, timeframe: &str) -> MainIndicatorData {
-    indicators::calculate(&snapshot.full_bars, timeframe)
+pub(super) fn calculate_indicators(snapshot: &ChartSnapshot) -> MainIndicatorData {
+    indicators::calculate(&snapshot.bars)
 }
 
 pub(super) fn data_request(history_limit: u64) -> ChartDataRequest {
     ChartDataRequest {
         history_limit: history_limit.max(indicators::EMA_200_PERIOD as u64 * EMA_WARMUP_MULTIPLIER),
         live: true,
-        fields: BarFields {
-            price: true,
-            volume_flow: true,
-            footprint: true,
-            ..Default::default()
-        },
     }
 }

@@ -3,7 +3,7 @@ mod render;
 
 use crate::{
     charts::AdxIndicatorData,
-    market::{BarFields, ChartDataRequest, ChartSnapshot},
+    market::{ChartDataRequest, ChartSnapshot},
 };
 
 pub(super) const PERIOD: i32 = 14;
@@ -15,16 +15,12 @@ pub(super) const MENU_LABEL: &str = "ADX";
 pub(super) use render::show;
 
 pub(super) fn calculate_indicators(snapshot: &ChartSnapshot) -> AdxIndicatorData {
-    indicators::calculate(&snapshot.full_bars)
+    indicators::calculate(&snapshot.bars)
 }
 
 pub(super) fn data_request(history_limit: u64) -> ChartDataRequest {
     ChartDataRequest {
         history_limit: history_limit.max(WARMUP_BARS),
         live: true,
-        fields: BarFields {
-            price: true,
-            ..Default::default()
-        },
     }
 }

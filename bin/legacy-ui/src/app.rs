@@ -47,22 +47,15 @@ type ChartLayout = Vec<Chart>;
 const CHARTS_PER_PAGE: usize = 4;
 const MAX_CHART_PAGES: usize = 2;
 const MAX_CHARTS: usize = CHARTS_PER_PAGE * MAX_CHART_PAGES;
-const SOURCE_OPTIONS: [(&str, &str); 3] = [
-    ("Binance", "binance"),
-    ("dYdX", "dydx"),
-    ("Hyperliquid", "hyperliquid"),
-];
+const SOURCE_OPTIONS: [(&str, &str); 1] = [("Binance", "binance")];
 const BINANCE_SYMBOLS: [&str; 4] = ["BTCUSDT", "ETHUSDT", "ADAUSDT", "SOLUSDT"];
-const DYDX_SYMBOLS: [&str; 1] = ["BTC-USD"];
-const HYPERLIQUID_SYMBOLS: [&str; 2] = ["BTC", "ETH"];
-const TIMEFRAME_OPTIONS: [&str; 7] = ["1m", "5m", "15m", "30m", "1h", "4h", "1d"];
+const TIMEFRAME_OPTIONS: [&str; 14] = [
+    "1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "8h", "12h", "1d", "3d", "1w",
+];
 
 fn symbols_for_source(source: &str) -> &'static [&'static str] {
-    match source {
-        "dydx" => &DYDX_SYMBOLS,
-        "hyperliquid" => &HYPERLIQUID_SYMBOLS,
-        _ => &BINANCE_SYMBOLS,
-    }
+    let _ = source;
+    &BINANCE_SYMBOLS
 }
 
 fn source_label(source: &str) -> &str {
@@ -81,8 +74,6 @@ pub struct ChartApp {
     network: NetworkRuntime,
     egui_ctx: egui::Context,
     logger: AppLogger,
-    institutional_audio: charts::institutional::InstitutionalAudioController,
-    institutional_audio_feed_id: Option<u64>,
     bar_close_audio: crate::bar_close_audio::BarCloseAudioController,
     logs_open: bool,
     info_bar_visible: bool,
@@ -98,27 +89,11 @@ pub struct ChartApp {
 
 #[derive(Clone, Copy)]
 enum TabAction {
-    AddChart {
-        feed_id: u64,
-        kind: ChartKind,
-    },
-    RemoveChart {
-        feed_id: u64,
-        chart_id: u64,
-    },
-    SetFootprintTimeframe {
-        feed_id: u64,
-        chart_id: u64,
-        timeframe_ms: u64,
-    },
-    SetChartPage {
-        feed_id: u64,
-        page: usize,
-    },
+    AddChart { feed_id: u64, kind: ChartKind },
+    RemoveChart { feed_id: u64, chart_id: u64 },
+    SetChartPage { feed_id: u64, page: usize },
     LoadMoreHistory,
-    OpenStopLoss {
-        feed_id: u64,
-    },
+    OpenStopLoss { feed_id: u64 },
 }
 
 impl ChartApp {
@@ -137,8 +112,6 @@ impl ChartApp {
             network,
             egui_ctx: cc.egui_ctx.clone(),
             logger,
-            institutional_audio: charts::institutional::InstitutionalAudioController::default(),
-            institutional_audio_feed_id: None,
             bar_close_audio: crate::bar_close_audio::BarCloseAudioController::default(),
             logs_open: false,
             info_bar_visible: false,
@@ -148,7 +121,8 @@ impl ChartApp {
             stop_loss_copied_price: None,
             initial_setup_open: true,
             initial_source: "binance".to_string(),
-            initial_symbol: "BTCUSDT".to_string(),
+            initial_symbol: std::env::var("LEGACY_UI_SYMBOL")
+                .unwrap_or_else(|_| "BTCUSDT".to_string()),
             initial_timeframe: "1m".to_string(),
         }
     }
@@ -275,9 +249,9 @@ impl ChartApp {
         };
         let chart_layout = ChartKind::DEFAULT
             .into_iter()
-            .map(|kind| self.new_chart(kind, &key.timeframe))
+            .map(|kind| self.new_chart(kind))
             .collect::<Vec<_>>();
-        let requests = Self::chart_requests(&chart_layout, DEFAULT_HISTORY_LIMIT, &key.timeframe);
+        let requests = Self::chart_requests(&chart_layout, DEFAULT_HISTORY_LIMIT);
         let requested_history = requests
             .iter()
             .map(|request| request.history_limit)
@@ -303,9 +277,6 @@ impl ChartApp {
 
         spawn_indicator_worker(IndicatorWorkerConfig {
             feed_id,
-            source: key.source.clone(),
-            symbol: key.symbol.clone(),
-            timeframe: key.timeframe.clone(),
             snapshot_rx: snapshot_rx.clone(),
             chart_plan_rx: indicator_plan_rx,
             update_rx: indicator_signal_rx,
@@ -353,20 +324,16 @@ impl ChartApp {
         self.activate_tab(self.tabs.len() - 1);
     }
 
-    fn new_chart(&mut self, kind: ChartKind, source_timeframe: &str) -> Chart {
+    fn new_chart(&mut self, kind: ChartKind) -> Chart {
         let id = self.next_chart_id;
         self.next_chart_id += 1;
-        Chart::new_for_source(id, kind, source_timeframe)
+        Chart::new(id, kind)
     }
 
-    fn chart_requests(
-        chart_layout: &ChartLayout,
-        history_limit: u64,
-        source_timeframe: &str,
-    ) -> Vec<ChartDataRequest> {
+    fn chart_requests(chart_layout: &ChartLayout, history_limit: u64) -> Vec<ChartDataRequest> {
         chart_layout
             .iter()
-            .map(|chart| chart.data_request(history_limit, source_timeframe))
+            .map(|chart| chart.data_request(history_limit))
             .collect()
     }
 
@@ -376,8 +343,7 @@ impl ChartApp {
 
     fn update_chart_requests(&self, feed_id: u64) {
         if let Some(tab) = self.tabs.iter().find(|tab| tab.feed_id == feed_id) {
-            let requests =
-                Self::chart_requests(&tab.charts, tab.requested_history, &tab.key.timeframe);
+            let requests = Self::chart_requests(&tab.charts, tab.requested_history);
             tab.indicator_plan_tx
                 .send_replace(Self::indicator_plan(&tab.charts));
             let _ = tab.indicator_signal_tx.try_send(());
@@ -420,7 +386,7 @@ impl ChartApp {
             }
 
             let snapshot = tab.snapshot_rx.borrow().clone();
-            if let Some(live_bar) = snapshot.full_bars.last().filter(|bar| !bar.is_final) {
+            if let Some(live_bar) = snapshot.bars.last().filter(|bar| !bar.is_final) {
                 if bar_close_timestamp_ms(live_bar.timestamp_ms, &tab.key.timeframe)
                     .is_some_and(|close_timestamp_ms| close_timestamp_ms > now_ms)
                 {
@@ -475,37 +441,6 @@ impl ChartApp {
         }
     }
 
-    fn update_institutional_audio(&mut self, ctx: &egui::Context) {
-        let Some(tab) = self.tabs.get(self.active_tab) else {
-            self.institutional_audio_feed_id = None;
-            return;
-        };
-        let feed_id = tab.feed_id;
-        let feed = feed_label(&tab.key);
-        let allow_sounds = self.institutional_audio_feed_id == Some(feed_id);
-        self.institutional_audio_feed_id = Some(feed_id);
-        let snapshot = tab.snapshot_rx.borrow().clone();
-        let indicators = tab.indicator_rx.borrow().clone();
-
-        for chart in tab
-            .charts
-            .iter()
-            .filter(|chart| chart.kind == ChartKind::InstitutionalTrades)
-        {
-            charts::institutional::update_audio(
-                ctx,
-                &mut self.institutional_audio,
-                chart.id,
-                feed_id,
-                &feed,
-                &snapshot,
-                &indicators,
-                allow_sounds,
-                &self.logger,
-            );
-        }
-    }
-
     fn close_tab(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
@@ -513,7 +448,6 @@ impl ChartApp {
 
         let active_tab_closed = self.active_tab == index;
         let tab = self.tabs.remove(index);
-        self.institutional_audio.remove_feed(tab.feed_id);
         self.bar_close_audio.remove_feed(tab.feed_id);
         self.logger.info(
             Some(feed_label(&tab.key)),
@@ -556,8 +490,7 @@ impl ChartApp {
             );
             return;
         }
-        let source_timeframe = self.tabs[tab_index].key.timeframe.clone();
-        let chart = self.new_chart(kind, &source_timeframe);
+        let chart = self.new_chart(kind);
         let feed = {
             let tab = &mut self.tabs[tab_index];
             if !add_chart_to_layout(&mut tab.charts, chart) {
@@ -622,7 +555,10 @@ impl ChartApp {
         let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
-        tab.requested_history = tab.requested_history.saturating_add(DEFAULT_HISTORY_LIMIT);
+        tab.requested_history = tab
+            .requested_history
+            .saturating_add(DEFAULT_HISTORY_LIMIT)
+            .min(crate::market::MAX_HISTORY_LIMIT);
         self.logger.info(
             Some(feed_label(&tab.key)),
             format!(
@@ -643,7 +579,6 @@ impl ChartApp {
         if !remove_chart_from_layout(&mut tab.charts, chart_id) {
             return;
         }
-        self.institutional_audio.remove_chart(feed_id, chart_id);
         tab.active_chart_page = tab
             .active_chart_page
             .min(chart_page_count(tab.charts.len()) - 1);
@@ -652,35 +587,6 @@ impl ChartApp {
         self.logger.info(
             Some(feed),
             "Chart cerrado en esta pestaña; cálculo actualizado",
-        );
-    }
-
-    fn set_footprint_timeframe(&mut self, feed_id: u64, chart_id: u64, timeframe_ms: u64) {
-        let Some((feed, label)) = self.tabs.iter_mut().find_map(|tab| {
-            if tab.feed_id != feed_id
-                || !charts::footprint::is_valid_timeframe(&tab.key.timeframe, timeframe_ms)
-            {
-                return None;
-            }
-            let chart = tab
-                .charts
-                .iter_mut()
-                .find(|chart| chart.id == chart_id && chart.kind == ChartKind::Footprint)?;
-            if chart.footprint_timeframe_ms == timeframe_ms {
-                return None;
-            }
-            chart.footprint_timeframe_ms = timeframe_ms;
-            Some((
-                feed_label(&tab.key),
-                charts::footprint::timeframe_label(timeframe_ms),
-            ))
-        }) else {
-            return;
-        };
-        self.update_chart_requests(feed_id);
-        self.logger.info(
-            Some(feed),
-            format!("Timeframe del Chart Footprint cambiado a {label}"),
         );
     }
 
@@ -694,7 +600,7 @@ impl ChartApp {
         let entries = logger.snapshot();
         let mut clear = false;
         egui::Window::new("Estado y logs")
-            .id(egui::Id::unique("native-ui-app-logs"))
+            .id(egui::Id::unique("legacy-ui-app-logs"))
             .open(&mut self.logs_open)
             .default_size([820.0, 420.0])
             .resizable(true)
@@ -758,7 +664,7 @@ impl ChartApp {
         }
 
         let mut selected_market = None;
-        egui::Modal::new(egui::Id::unique("native-ui-initial-market-dialog")).show(ctx, |ui| {
+        egui::Modal::new(egui::Id::unique("legacy-ui-initial-market-dialog")).show(ctx, |ui| {
             ui.set_min_width(340.0);
             ui.heading(RichText::new("Selecciona el mercado").color(TEXT));
             ui.label(
@@ -840,7 +746,7 @@ impl ChartApp {
         let active_feed = self.tabs.get(self.active_tab).map(|tab| {
             let snapshot = tab.snapshot_rx.borrow().clone();
             let live_price = snapshot
-                .full_bars
+                .bars
                 .last()
                 .filter(|bar| !bar.is_final)
                 .map(|bar| bar.candle.close)
@@ -858,7 +764,7 @@ impl ChartApp {
         let previous_copied_price = self.stop_loss_copied_price.clone();
 
         let response =
-            egui::Modal::new(egui::Id::unique("native-ui-stop-loss-dialog")).show(ctx, |ui| {
+            egui::Modal::new(egui::Id::unique("legacy-ui-stop-loss-dialog")).show(ctx, |ui| {
                 ui.set_min_width(340.0);
                 ui.heading(RichText::new("Calculadora de Stop Loss").color(TEXT));
                 ui.add_space(8.0);
@@ -964,7 +870,7 @@ impl ChartApp {
         action: &mut Option<TabAction>,
     ) -> egui::Rect {
         let snapshot = tab.snapshot_rx.borrow().clone();
-        let last = snapshot.full_bars.last().map(|bar| bar.candle);
+        let last = snapshot.bars.last().map(|bar| bar.candle);
         let precision = if tab.key.symbol == "ADAUSDT" { 4 } else { 2 };
         let status_text = match &snapshot.status {
             FeedStatus::Loading => "Cargando".to_string(),
@@ -996,7 +902,7 @@ impl ChartApp {
                             .small(),
                     );
                     ui.label(
-                        RichText::new(format!("{} Bars completas", snapshot.full_bars.len()))
+                        RichText::new(format!("{} velas OHLCV", snapshot.bars.len()))
                             .color(MUTED)
                             .small(),
                     );
@@ -1069,7 +975,14 @@ impl ChartApp {
                     );
                 }
             });
-            if ui.button("Cargar 50 Bars más").clicked() {
+            if ui
+                .add_enabled(
+                    tab.requested_history < crate::market::MAX_HISTORY_LIMIT,
+                    egui::Button::new("Cargar 50 velas más"),
+                )
+                .on_hover_text("El feed admite hasta 1.500 velas por consulta")
+                .clicked()
+            {
                 *action = Some(TabAction::LoadMoreHistory);
             }
             if ui.button("Stop Loss").clicked() {
@@ -1114,7 +1027,7 @@ impl ChartApp {
             }
             let countdown_timestamp_ms = tab
                 .countdown_zero_timestamp_ms
-                .or_else(|| snapshot.full_bars.last().map(|bar| bar.timestamp_ms));
+                .or_else(|| snapshot.bars.last().map(|bar| bar.timestamp_ms));
             let countdown = countdown_timestamp_ms.and_then(|timestamp_ms| {
                 bar_close_countdown_seconds(timestamp_ms, &tab.key.timeframe, unix_time_ms())
             });
@@ -1168,7 +1081,6 @@ impl eframe::App for ChartApp {
             .frame(egui::Frame::new().fill(BACKGROUND).inner_margin(14.0))
             .show(ui, |ui| {
                 self.show_tabs(ui);
-                self.update_institutional_audio(ui.ctx());
                 self.update_bar_close_sounds(ui.ctx());
                 ui.separator();
                 ui.add_space(8.0);
@@ -1210,7 +1122,6 @@ impl eframe::App for ChartApp {
             {
                 let (default_pos, default_size, min_size) =
                     chart_window_geometry(chart_area, index, page_chart_count);
-                let mut footprint_timeframe_change = None;
                 let closed = charts::show_window(
                     ui.ctx(),
                     chart,
@@ -1220,22 +1131,13 @@ impl eframe::App for ChartApp {
                     &snapshot,
                     &indicators,
                     &self.logger,
-                    &mut self.institutional_audio,
                     self.chart_layout_revision,
                     chart_area,
                     default_pos,
                     default_size,
                     min_size,
                     chart_count > 1,
-                    &mut footprint_timeframe_change,
                 );
-                if let Some(timeframe_ms) = footprint_timeframe_change {
-                    action = Some(TabAction::SetFootprintTimeframe {
-                        feed_id: tab.feed_id,
-                        chart_id: chart.id,
-                        timeframe_ms,
-                    });
-                }
                 if closed {
                     action = Some(TabAction::RemoveChart {
                         feed_id: tab.feed_id,
@@ -1252,11 +1154,6 @@ impl eframe::App for ChartApp {
             Some(TabAction::RemoveChart { feed_id, chart_id }) => {
                 self.remove_chart(feed_id, chart_id)
             }
-            Some(TabAction::SetFootprintTimeframe {
-                feed_id,
-                chart_id,
-                timeframe_ms,
-            }) => self.set_footprint_timeframe(feed_id, chart_id, timeframe_ms),
             Some(TabAction::SetChartPage { feed_id, page }) => self.set_chart_page(feed_id, page),
             Some(TabAction::LoadMoreHistory) => self.load_more_history(),
             Some(TabAction::OpenStopLoss { feed_id }) => self.open_stop_loss_dialog(feed_id),
@@ -1274,12 +1171,19 @@ fn feed_label(key: &FeedKey) -> String {
 fn timeframe_millis(timeframe: &str) -> Option<u64> {
     match timeframe {
         "1m" => Some(60_000),
+        "3m" => Some(180_000),
         "5m" => Some(300_000),
         "15m" => Some(900_000),
         "30m" => Some(1_800_000),
         "1h" => Some(3_600_000),
+        "2h" => Some(7_200_000),
         "4h" => Some(14_400_000),
+        "6h" => Some(21_600_000),
+        "8h" => Some(28_800_000),
+        "12h" => Some(43_200_000),
         "1d" => Some(86_400_000),
+        "3d" => Some(259_200_000),
+        "1w" => Some(604_800_000),
         _ => None,
     }
 }
@@ -1412,16 +1316,12 @@ mod tests {
     }
 
     #[test]
-    fn symbol_choices_follow_the_selected_source() {
+    fn symbol_choices_match_the_binance_ohlcv_feed() {
         assert_eq!(
             symbols_for_source("binance"),
             ["BTCUSDT", "ETHUSDT", "ADAUSDT", "SOLUSDT"]
         );
-        assert_eq!(symbols_for_source("dydx"), ["BTC-USD"]);
-        assert_eq!(symbols_for_source("hyperliquid"), ["BTC", "ETH"]);
         assert_eq!(source_label("binance"), "Binance");
-        assert_eq!(source_label("dydx"), "dYdX");
-        assert_eq!(source_label("hyperliquid"), "Hyperliquid");
     }
 
     #[test]

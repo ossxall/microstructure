@@ -12,7 +12,7 @@ SYMBOL = os.getenv("FEED_SYMBOL", "BTCUSDT").upper()
 # these source candles and must never change the upstream subscription.
 INTERVAL = "1m"
 DB_PATH = os.getenv("FEED_DB_PATH", "data/feed.db")
-START_DATE = os.getenv("FEED_START_DATE", "2026-08-01")
+START_DATE = os.getenv("FEED_START_DATE", "2026-11-01")
 
 REST_TIMEOUT_CONNECT = float(os.getenv("FEED_REST_TIMEOUT_CONNECT", "5"))
 REST_TIMEOUT_READ = float(os.getenv("FEED_REST_TIMEOUT_READ", "20"))
