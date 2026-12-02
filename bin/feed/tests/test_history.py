@@ -5,10 +5,17 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from feed import database, history, rest, websocket
+from feed import database, history, rest, status, websocket
 from feed.config import INTERVAL, SYMBOL
-from feed.history import bucket_start, bucket_end, load_bucket_candle
-from feed.live import LiveHub
+from feed.history import (
+    UnsupportedSource,
+    bucket_start,
+    bucket_end,
+    load_bucket_candle,
+    validate_source,
+)
+from feed.live import LiveHub, initial_live_message
+from feed.state import STATE
 
 
 class FeedHistoryTests(unittest.TestCase):
@@ -56,6 +63,35 @@ class FeedHistoryTests(unittest.TestCase):
 
     def test_binance_source_interval_is_always_one_minute(self):
         self.assertEqual(INTERVAL, "1m")
+
+    def test_source_parameter_is_supported_by_history_and_websocket_routes(self):
+        self.assertEqual(validate_source("BINANCE"), "binance")
+        with self.assertRaises(UnsupportedSource):
+            validate_source("other")
+
+        history_handler = object.__new__(status._StatusHandler)
+        history_handler.send_json = mock.Mock()
+        with mock.patch.object(status, "load_history", return_value=[]):
+            history_handler.handle_history(
+                "symbol=BTCUSDT&timeframe=1m&source=binance"
+            )
+        history_handler.send_json.assert_called_once()
+        status_code, payload = history_handler.send_json.call_args.args
+        self.assertEqual(status_code, 200)
+        self.assertEqual(payload["source"], "binance")
+
+        websocket_handler = object.__new__(status._StatusHandler)
+        websocket_handler.headers = {}
+        websocket_handler.send_json = mock.Mock()
+        websocket_handler.handle_live_websocket(
+            "symbol=BTCUSDT&timeframe=1m&source=binance"
+        )
+        # A valid source reaches the handshake check; this fake request lacks
+        # the WebSocket headers and therefore receives the expected 426.
+        self.assertEqual(websocket_handler.send_json.call_args.args[0], 426)
+
+        snapshot = json.loads(initial_live_message(SYMBOL, "1m", "binance"))
+        self.assertEqual(snapshot["source"], "binance")
 
     def test_three_day_bucket_uses_binance_epoch_anchor(self):
         binance_open_time = 1_795_824_000_000  # 2026-11-28 00:00 UTC
@@ -150,6 +186,51 @@ class FeedHistoryTests(unittest.TestCase):
         self.assertEqual(updated["volume"], 9)
         self.assertEqual(updated["high"], 118)
 
+    def test_live_resampling_reloads_baseline_after_rest_history_correction(self):
+        target_start = bucket_start(int(time.time() * 1000) - 30 * 60_000, "5m")
+        for minute, high in ((0, 110), (1, 115)):
+            self.save_minute(
+                target_start + minute * 60_000,
+                open_price=100,
+                high=high,
+                low=90,
+                close=105,
+                volume=2,
+            )
+
+        hub = LiveHub()
+        current = {
+            "open_time": target_start + 2 * 60_000,
+            "close_time": target_start + 3 * 60_000 - 1,
+            "open": 100,
+            "high": 116,
+            "low": 90,
+            "close": 105,
+            "volume": 2,
+            "quote_volume": 20,
+            "trades": 2,
+            "taker_buy_base": 1,
+            "taker_buy_quote": 10,
+            "is_closed": 0,
+            "source": "websocket",
+        }
+        first = hub._aggregate_update("5m", current)
+        self.assertEqual(first["high"], 116)
+
+        # REST corrects a closed 1m candle already included in the cached base.
+        self.save_minute(
+            target_start + 60_000,
+            open_price=100,
+            high=130,
+            low=90,
+            close=105,
+            volume=2,
+        )
+        updated_current = {**current, "high": 117}
+
+        updated = hub._aggregate_update("5m", updated_current)
+        self.assertEqual(updated["high"], 130)
+
     def test_late_provisional_update_cannot_regress_live_aggregate(self):
         target_start = bucket_start(int(time.time() * 1000) - 30 * 60_000, "5m")
         for minute in range(2):
@@ -207,7 +288,9 @@ class FeedHistoryTests(unittest.TestCase):
                 "quote_volume": 10.0,
             }
             self.assertTrue(websocket._save_and_publish(next_minute))
-            emitted = json.loads(subscriber.messages.get_nowait())["data"]
+            message = json.loads(subscriber.messages.get_nowait())
+            emitted = message["data"]
+            self.assertEqual(message["source"], "binance")
             self.assertEqual(emitted["high"], 120)
             self.assertEqual(emitted["volume"], 10.0)
         finally:
@@ -274,6 +357,43 @@ class FeedHistoryTests(unittest.TestCase):
         ):
             self.assertEqual(rest._backfill_historical_gaps(object()), 0)
         fetch.assert_called_once()
+
+    def test_interrupted_initial_backfill_is_not_marked_completed(self):
+        STATE.stop_event.clear()
+        STATE.backfill_done.clear()
+        STATE.update_diagnostics("backfill", progress_percent=0.0)
+        session = mock.Mock()
+
+        def stop_during_fetch(*args, **kwargs):
+            STATE.stop_event.set()
+            return 10
+
+        try:
+            with (
+                mock.patch.object(rest, "create_session", return_value=session),
+                mock.patch.object(rest, "get_latest_open_time", return_value=None),
+                mock.patch.object(
+                    rest, "_fetch_backfill_range", side_effect=stop_during_fetch
+                ),
+            ):
+                rest.initial_backfill_worker()
+
+            self.assertEqual(STATE.backfill_diagnostics["status"], "stopped")
+            self.assertNotEqual(
+                STATE.backfill_diagnostics["progress_percent"], 100.0
+            )
+            connection = database.db_connect()
+            try:
+                status = connection.execute(
+                    "SELECT value FROM collector_state WHERE key='backfill_status'"
+                ).fetchone()[0]
+            finally:
+                connection.close()
+            self.assertEqual(status, "stopped")
+            session.close.assert_called_once()
+        finally:
+            STATE.stop_event.clear()
+            STATE.backfill_done.clear()
 
 
 if __name__ == "__main__":

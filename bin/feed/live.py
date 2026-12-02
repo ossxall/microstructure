@@ -11,14 +11,17 @@ from dataclasses import dataclass, field
 
 from .config import INTERVAL_MS, SYMBOL, logger
 from .history import (
+    DEFAULT_SOURCE,
     HistoryUnavailable,
     aggregate_live_source,
     bucket_start,
     load_bucket_aggregate_before,
     load_history,
+    validate_source,
     validate_symbol,
     validate_timeframe,
 )
+from .state import STATE
 
 MAX_CLIENT_FRAME_BYTES = 64 * 1024
 LIVE_PING_SECONDS = 20
@@ -29,6 +32,7 @@ LIVE_PONG_TIMEOUT_SECONDS = 45
 class LiveSubscriber:
     symbol: str
     timeframe: str
+    source: str = DEFAULT_SOURCE
     messages: queue.Queue = field(default_factory=lambda: queue.Queue(maxsize=8))
 
 
@@ -40,9 +44,11 @@ class LiveHub:
         self._subscribers = set()
         self._live_buckets = {}
 
-    def subscribe(self, symbol, timeframe):
+    def subscribe(self, symbol, timeframe, source=DEFAULT_SOURCE):
         subscriber = LiveSubscriber(
-            validate_symbol(symbol), validate_timeframe(timeframe)
+            validate_symbol(symbol),
+            validate_timeframe(timeframe),
+            validate_source(source),
         )
         with self._lock:
             self._subscribers.add(subscriber)
@@ -59,15 +65,18 @@ class LiveHub:
                 subscriber
                 for subscriber in self._subscribers
                 if subscriber.symbol == SYMBOL
+                and subscriber.source == DEFAULT_SOURCE
             ]
         if not subscribers:
             return
 
-        by_timeframe = {}
+        by_subscription = {}
         for subscriber in subscribers:
-            by_timeframe.setdefault(subscriber.timeframe, []).append(subscriber)
+            by_subscription.setdefault(
+                (subscriber.timeframe, subscriber.source), []
+            ).append(subscriber)
 
-        for timeframe, listeners in by_timeframe.items():
+        for (timeframe, source), listeners in by_subscription.items():
             try:
                 candle = self._aggregate_update(timeframe, source_candle)
             except HistoryUnavailable:
@@ -79,6 +88,7 @@ class LiveHub:
                 {
                     "type": "candle",
                     "symbol": SYMBOL,
+                    "source": source,
                     "timeframe": timeframe,
                     "data": candle,
                 },
@@ -111,20 +121,35 @@ class LiveHub:
                 # already newer and will be sent independently.
                 return None
 
+            history_revision = STATE.history_revision
+            history_changed = (
+                state is not None
+                and state["history_revision"] != history_revision
+            )
             must_seed = (
                 state is None
                 or state["bucket_start"] != start
                 or source_open_time > state["source_open_time"] + INTERVAL_MS
+                or history_changed
             )
             if must_seed:
                 base = load_bucket_aggregate_before(
                     SYMBOL, timeframe, source_open_time
                 )
+                # If a REST correction committed while the baseline was
+                # loading, reload once and retain the earlier generation so
+                # the next update can detect any further concurrent change.
+                if history_revision != STATE.history_revision:
+                    history_revision = STATE.history_revision
+                    base = load_bucket_aggregate_before(
+                        SYMBOL, timeframe, source_open_time
+                    )
                 state = {
                     "bucket_start": start,
                     "source_open_time": source_open_time,
                     "base": base,
                     "current": None,
+                    "history_revision": history_revision,
                 }
                 self._live_buckets[key] = state
             elif source_open_time > state["source_open_time"]:
@@ -135,6 +160,7 @@ class LiveHub:
                     SYMBOL, timeframe, source_open_time
                 )
                 state["source_open_time"] = source_open_time
+                state["history_revision"] = history_revision
 
             candle = aggregate_live_source(state["base"], timeframe, source_candle)
             state["current"] = dict(source_candle)
@@ -259,14 +285,16 @@ def serve_live_connection(connection, subscriber, initial_message, stop_event):
         logger.debug("Cliente WebSocket desconectado", exc_info=True)
 
 
-def initial_live_message(symbol, timeframe):
+def initial_live_message(symbol, timeframe, source=DEFAULT_SOURCE):
     """Create the initial snapshot sent immediately after a WS handshake."""
-    candles = load_history(symbol, timeframe, limit=1)
+    source = validate_source(source)
+    candles = load_history(symbol, timeframe, limit=1, source=source)
     candle = candles[-1] if candles else None
     return json.dumps(
         {
             "type": "snapshot",
             "symbol": symbol,
+            "source": source,
             "timeframe": timeframe,
             "data": candle,
         },

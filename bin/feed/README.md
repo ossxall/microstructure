@@ -21,15 +21,16 @@ Por defecto, el servicio escucha en `127.0.0.1:8788`.
 ### Historial HTTP
 
 ```text
-GET /live/feed/klines?symbol=BTCUSDT&timeframe=5m&limit=500
+GET /live/feed/klines?symbol=BTCUSDT&timeframe=5m&limit=500&source=binance
 ```
 
 `symbol` y `timeframe` son obligatorios; `limit` es opcional y por defecto es
-500 (rango permitido: 1–1500). Timeframes soportados: `1m`, `3m`, `5m`, `15m`,
-`30m`, `1h`, `2h`, `4h`, `6h`, `8h`, `12h`, `1d`, `3d`, `1w` y `1M`.
+500 (rango permitido: 1–1500). `source` es opcional y por defecto `binance`;
+actualmente es el único proveedor soportado. Timeframes soportados: `1m`, `3m`,
+`5m`, `15m`, `30m`, `1h`, `2h`, `4h`, `6h`, `8h`, `12h`, `1d`, `3d`, `1w` y `1M`.
 
-La respuesta contiene `symbol`, `timeframe`, `count` y `candles`, en orden
-cronológico ascendente. Cada vela incluye tiempos Unix en milisegundos,
+La respuesta contiene `symbol`, `source`, `timeframe`, `count` y `candles`, en
+orden cronológico ascendente. Cada vela incluye tiempos Unix en milisegundos,
 OHLCV, volúmenes de cotización, operaciones, taker-buy y `is_closed`. Las
 velas resampleadas solo se marcan cerradas cuando están presentes y cerradas
 todas sus velas fuente de 1 minuto.
@@ -37,14 +38,15 @@ todas sus velas fuente de 1 minuto.
 ### Vela viva WebSocket
 
 ```text
-ws://127.0.0.1:8788/live/feed/ws?symbol=BTCUSDT&timeframe=5m
+ws://127.0.0.1:8788/live/feed/ws?symbol=BTCUSDT&timeframe=5m&source=binance
 ```
 
 Al conectar se envía un mensaje `snapshot` y, ante cada actualización de la
-fuente de 1 minuto, mensajes `candle` con la vela del timeframe solicitado:
+fuente de 1 minuto, mensajes `candle` con `source` y la vela del timeframe
+solicitado:
 
 ```json
-{"type":"candle","symbol":"BTCUSDT","timeframe":"5m","data":{"open_time":0,"close_time":299999,"open":1,"high":2,"low":1,"close":2,"volume":3,"quote_volume":3,"trades":1,"taker_buy_base":1,"taker_buy_quote":1,"source_candles":5,"is_closed":true}}
+{"type":"candle","symbol":"BTCUSDT","source":"binance","timeframe":"5m","data":{"open_time":0,"close_time":299999,"open":1,"high":2,"low":1,"close":2,"volume":3,"quote_volume":3,"trades":1,"taker_buy_base":1,"taker_buy_quote":1,"source_candles":5,"is_closed":true}}
 ```
 
 ### Diagnóstico

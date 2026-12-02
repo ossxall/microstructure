@@ -33,6 +33,8 @@ SUPPORTED_TIMEFRAMES = {
 }
 MAX_HISTORY_LIMIT = 1500
 DEFAULT_HISTORY_LIMIT = 500
+DEFAULT_SOURCE = "binance"
+SUPPORTED_SOURCES = {DEFAULT_SOURCE}
 _SYMBOL_PATTERN = re.compile(r"^[A-Z0-9]{2,30}$")
 _CANDLE_COLUMNS = """
     open_time, close_time, open, high, low, close, volume,
@@ -48,6 +50,10 @@ class UnsupportedSymbol(InvalidHistoryRequest):
     """This feed process collects only its configured Binance symbol."""
 
 
+class UnsupportedSource(InvalidHistoryRequest):
+    """This feed process does not collect the requested provider yet."""
+
+
 class HistoryUnavailable(RuntimeError):
     """The local candle database is not available."""
 
@@ -61,6 +67,16 @@ def validate_symbol(value):
             f"este feed sirve {SYMBOL}; configura FEED_SYMBOL para otro símbolo"
         )
     return symbol
+
+
+def validate_source(value=DEFAULT_SOURCE):
+    source = str(value).strip().lower()
+    if source not in SUPPORTED_SOURCES:
+        supported = ", ".join(sorted(SUPPORTED_SOURCES))
+        raise UnsupportedSource(
+            f"source no soportado; este feed sirve: {supported}"
+        )
+    return source
 
 
 def validate_timeframe(value):
@@ -293,11 +309,17 @@ def aggregate_live_source(base_aggregate, timeframe, source_candle):
     return _finish_aggregate(aggregate, timeframe, int(time.time() * 1000))
 
 
-def load_history(symbol, timeframe, limit=DEFAULT_HISTORY_LIMIT):
+def load_history(
+    symbol,
+    timeframe,
+    limit=DEFAULT_HISTORY_LIMIT,
+    source=DEFAULT_SOURCE,
+):
     """Return up to ``limit`` candles, aggregating only stored 1m source bars."""
     symbol = validate_symbol(symbol)
     timeframe = validate_timeframe(timeframe)
     limit = validate_limit(limit)
+    validate_source(source)
     now_ms = int(time.time() * 1000)
     latest_bucket = bucket_start(now_ms, timeframe)
     # Read one extra bucket so a just-started/temporarily missing current

@@ -23,6 +23,9 @@ class FeedState:
         self.ws_last_reconnect_utc = None
         self.ws_last_reconnect_delay_seconds = None
         self.process_started_monotonic = time.monotonic()
+        # Process-local generation used to invalidate cached live aggregates
+        # when REST corrects already-closed source candles.
+        self.history_revision = 0
 
         self.runtime_state = {
             "collector_status": "starting",

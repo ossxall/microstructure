@@ -299,6 +299,18 @@ def initial_backfill_worker():
                     )
                     total += _fetch_backfill_range(session, start_ms, end_ms)
 
+        if STATE.stop_event.is_set():
+            logger.info("Backfill interrumpido: %s velas procesadas", total)
+            update_diagnostics(
+                "backfill",
+                status="stopped",
+                completed_at=utc_iso(),
+                last_error=None,
+                _running_since_monotonic=None,
+            )
+            set_state("backfill_status", "stopped")
+            return
+
         logger.info("Backfill terminado: %s velas", total)
         update_diagnostics(
             "backfill",

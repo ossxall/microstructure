@@ -39,11 +39,14 @@ from .config import (
 )
 from .history import (
     DEFAULT_HISTORY_LIMIT,
+    DEFAULT_SOURCE,
     HistoryUnavailable,
     InvalidHistoryRequest,
+    UnsupportedSource,
     UnsupportedSymbol,
     load_history,
     validate_limit,
+    validate_source,
     validate_symbol,
     validate_timeframe,
 )
@@ -425,9 +428,19 @@ class _StatusHandler(BaseHTTPRequestHandler):
 
     def handle_history(self, query):
         try:
-            values = self._query_values(query, {"symbol", "timeframe", "limit"})
+            values = self._query_values(
+                query, {"symbol", "timeframe", "limit", "source"}
+            )
             symbol = validate_symbol(self._query_value(values, "symbol"))
             timeframe = validate_timeframe(self._query_value(values, "timeframe"))
+            source = validate_source(
+                self._query_value(
+                    values,
+                    "source",
+                    required=False,
+                    default=DEFAULT_SOURCE,
+                )
+            )
             limit_value = self._query_value(
                 values,
                 "limit",
@@ -435,9 +448,10 @@ class _StatusHandler(BaseHTTPRequestHandler):
                 default=DEFAULT_HISTORY_LIMIT,
             )
             limit = validate_limit(limit_value)
-            candles = load_history(symbol, timeframe, limit)
+            candles = load_history(symbol, timeframe, limit, source)
             payload = {
                 "symbol": symbol,
+                "source": source,
                 "timeframe": timeframe,
                 "limit": limit,
                 "count": len(candles),
@@ -445,6 +459,8 @@ class _StatusHandler(BaseHTTPRequestHandler):
             }
             self.send_json(200, payload)
         except UnsupportedSymbol as exc:
+            self.send_json(404, {"error": str(exc)})
+        except UnsupportedSource as exc:
             self.send_json(404, {"error": str(exc)})
         except InvalidHistoryRequest as exc:
             self.send_json(400, {"error": str(exc)})
@@ -462,10 +478,21 @@ class _StatusHandler(BaseHTTPRequestHandler):
 
     def handle_live_websocket(self, query):
         try:
-            values = self._query_values(query, {"symbol", "timeframe"})
+            values = self._query_values(query, {"symbol", "timeframe", "source"})
             symbol = validate_symbol(self._query_value(values, "symbol"))
             timeframe = validate_timeframe(self._query_value(values, "timeframe"))
+            source = validate_source(
+                self._query_value(
+                    values,
+                    "source",
+                    required=False,
+                    default=DEFAULT_SOURCE,
+                )
+            )
         except UnsupportedSymbol as exc:
+            self.send_json(404, {"error": str(exc)})
+            return
+        except UnsupportedSource as exc:
             self.send_json(404, {"error": str(exc)})
             return
         except InvalidHistoryRequest as exc:
@@ -504,13 +531,13 @@ class _StatusHandler(BaseHTTPRequestHandler):
         except OSError:
             return
 
-        subscriber = LIVE_HUB.subscribe(symbol, timeframe)
+        subscriber = LIVE_HUB.subscribe(symbol, timeframe, source)
         try:
             try:
-                initial = initial_live_message(symbol, timeframe)
+                initial = initial_live_message(symbol, timeframe, source)
             except HistoryUnavailable as exc:
                 initial = json.dumps(
-                    {"type": "error", "error": str(exc)},
+                    {"type": "error", "source": source, "error": str(exc)},
                     separators=(",", ":"),
                 )
             serve_live_connection(

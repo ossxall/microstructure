@@ -498,6 +498,9 @@ def save_candle(candle):
                     (key, str(revision + 1), utc_iso()),
                 )
             conn.commit()
-            return cursor.rowcount > 0
+            saved = cursor.rowcount > 0
+            if historical_change and saved:
+                STATE.history_revision += 1
+            return saved
         finally:
             conn.close()
