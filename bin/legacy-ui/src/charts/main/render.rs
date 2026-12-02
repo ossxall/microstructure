@@ -1,7 +1,7 @@
 use eframe::egui::{self, Color32, Shape, Stroke};
 use egui_plot::{
-    Axis, HPlacement, Line, LineStyle, MarkerShape, Plot, PlotBounds, PlotGeometry, PlotItem,
-    PlotItemBase, PlotMemory, PlotPoint, PlotPoints, PlotTransform, Points, Polygon, Text,
+    Axis, FilledArea, HPlacement, Line, MarkerShape, Plot, PlotBounds, PlotGeometry, PlotItem,
+    PlotItemBase, PlotMemory, PlotPoint, PlotPoints, PlotTransform, PlotUi, Points, Polygon, Text,
 };
 
 use std::ops::RangeInclusive;
@@ -9,16 +9,17 @@ use std::ops::RangeInclusive;
 use crate::{
     app_log::AppLogger,
     charts::shared::{self, show_waiting},
-    charts::{ChartIndicatorData, ChartKind, IndicatorSnapshot, ReversalSide},
+    charts::{ChartIndicatorData, ChartKind, IndicatorSnapshot, WavePoint},
     market::ChartSnapshot,
     theme::{EMA_55, EMA_200, GRID, LIME, VOLUME},
 };
 
 use super::{INITIAL_VISIBLE_BARS, indicators};
 
-const REVERSAL_BAND: Color32 = Color32::from_rgb(255, 215, 0);
-const REVERSAL_BEAR: Color32 = Color32::from_rgb(255, 0, 0);
-const REVERSAL_RSI: Color32 = Color32::from_rgb(147, 112, 219);
+const WAVE_BAND: Color32 = Color32::from_rgb(105, 105, 105);
+const WAVE_FAST: Color32 = Color32::from_rgb(0, 255, 255);
+const WAVE_BUY: Color32 = Color32::from_rgb(0, 255, 0);
+const WAVE_SELL: Color32 = Color32::from_rgb(255, 0, 0);
 const VOLUME_BAR: Color32 = Color32::from_gray(128);
 const VOLUME_HEIGHT_FRACTION: f32 = 0.18 * 0.92;
 
@@ -122,25 +123,20 @@ pub fn show(
             ui.label(egui::RichText::new("EMA 55").color(EMA_55).small());
             ui.label(egui::RichText::new("EMA 200").color(EMA_200).small());
             ui.label(
-                egui::RichText::new("REV · ATR 55 ×4")
-                    .color(REVERSAL_BAND)
+                egui::RichText::new("WAVE · BB 20 ×2")
+                    .color(WAVE_BAND)
                     .small(),
             );
-            if let Some(rsi) = main_indicators
-                .and_then(|main| main.reversal.points.last())
-                .and_then(|point| point.rsi)
-            {
-                ui.label(
-                    egui::RichText::new(format!("RSI 20 · {rsi:.1}"))
-                        .color(REVERSAL_RSI)
-                        .small(),
-                );
-            }
+            ui.label(
+                egui::RichText::new("EMA 3 + AO 5/34")
+                    .color(WAVE_FAST)
+                    .small(),
+            );
             if let Some(bar) = live_bar {
                 let price_color = if bar.candle.is_bullish() {
                     LIME
                 } else {
-                    REVERSAL_BEAR
+                    WAVE_SELL
                 };
                 ui.label(
                     egui::RichText::new(format!("LIVE · {}", format_live_price(bar.candle.close)))
@@ -237,6 +233,12 @@ pub fn show(
             });
         }
 
+        if let Some(wave) = main_indicators.map(|indicators| &indicators.wave) {
+            let visible_point_range =
+                shared::visible_range(&wave.points, &x_bounds, |point| point.time);
+            add_wave_fills(plot_ui, chart_id, &wave.points[visible_point_range]);
+        }
+
         for (index, bar) in visible_bars.iter().enumerate() {
             let candle = bar.candle;
             let x = candle.timestamp_ms as f64 / 1_000.0;
@@ -281,6 +283,105 @@ pub fn show(
         // calculates the newer market generation. Hiding these overlays during
         // that interval makes the chart flicker on every live update.
         if let Some(main_indicators) = main_indicators {
+            let wave = &main_indicators.wave;
+            let visible_wave_range =
+                shared::visible_range(&wave.points, &x_bounds, |point| point.time);
+            let visible_wave_points = &wave.points[visible_wave_range];
+            for (name, color, width, select_value) in [
+                ("Wave banda superior", WAVE_BAND, 1.0, 0_usize),
+                ("Wave banda inferior", WAVE_BAND, 1.0, 1_usize),
+                ("Wave basis", Color32::from_gray(170), 1.3, 2_usize),
+                ("Wave EMA 3", WAVE_FAST, 2.0, 3_usize),
+            ] {
+                let points = visible_wave_points
+                    .iter()
+                    .filter_map(|point| {
+                        let value = match select_value {
+                            0 => point.upper_band,
+                            1 => point.lower_band,
+                            2 => point.basis,
+                            _ => point.fast_ema,
+                        }?;
+                        Some([point.time, value])
+                    })
+                    .collect::<Vec<_>>();
+                if !points.is_empty() {
+                    plot_ui.line(
+                        Line::new(name, PlotPoints::from(points))
+                            .color(color)
+                            .width(width)
+                            .allow_hover(false),
+                    );
+                }
+            }
+
+            let wave_buys = visible_wave_points
+                .iter()
+                .filter(|point| point.buy)
+                .map(|point| {
+                    let offset = (point.high - point.low)
+                        .max(point.low.abs() * 0.0001)
+                        .max(1e-9);
+                    [point.time, point.low - offset]
+                })
+                .collect::<Vec<_>>();
+            if !wave_buys.is_empty() {
+                plot_ui.points(
+                    Points::new("Wave Buy", PlotPoints::from(wave_buys))
+                        .shape(MarkerShape::Up)
+                        .radius(8.0)
+                        .color(WAVE_BUY),
+                );
+            }
+            let wave_sells = visible_wave_points
+                .iter()
+                .filter(|point| point.sell)
+                .map(|point| {
+                    let offset = (point.high - point.low)
+                        .max(point.high.abs() * 0.0001)
+                        .max(1e-9);
+                    [point.time, point.high + offset]
+                })
+                .collect::<Vec<_>>();
+            if !wave_sells.is_empty() {
+                plot_ui.points(
+                    Points::new("Wave Sell", PlotPoints::from(wave_sells))
+                        .shape(MarkerShape::Down)
+                        .radius(8.0)
+                        .color(WAVE_SELL),
+                );
+            }
+            for (index, point) in visible_wave_points.iter().enumerate() {
+                if point.buy {
+                    let offset = (point.high - point.low)
+                        .max(point.low.abs() * 0.0001)
+                        .max(1e-9);
+                    plot_ui.text(
+                        Text::new(
+                            format!("wave-buy-label-{chart_id}-{index}"),
+                            PlotPoint::new(point.time, point.low - offset * 2.0),
+                            "Buy",
+                        )
+                        .color(WAVE_BUY)
+                        .anchor(egui::Align2::CENTER_TOP),
+                    );
+                }
+                if point.sell {
+                    let offset = (point.high - point.low)
+                        .max(point.high.abs() * 0.0001)
+                        .max(1e-9);
+                    plot_ui.text(
+                        Text::new(
+                            format!("wave-sell-label-{chart_id}-{index}"),
+                            PlotPoint::new(point.time, point.high + offset * 2.0),
+                            "Sell",
+                        )
+                        .color(WAVE_SELL)
+                        .anchor(egui::Align2::CENTER_BOTTOM),
+                    );
+                }
+            }
+
             for (period, color, width, source_points) in [
                 (
                     indicators::EMA_55_PERIOD,
@@ -308,157 +409,117 @@ pub fn show(
                         .allow_hover(false),
                 );
             }
-
-            let reversal = &main_indicators.reversal;
-            let visible_point_range =
-                shared::visible_range(&reversal.points, &x_bounds, |point| point.time);
-            let visible_points = &reversal.points[visible_point_range];
-            for (name, color, upper) in [
-                ("Reversal banda superior", REVERSAL_BAND, true),
-                ("Reversal banda inferior", REVERSAL_BAND, false),
-            ] {
-                let points = visible_points
-                    .iter()
-                    .filter_map(|point| {
-                        let value = if upper {
-                            point.upper_band
-                        } else {
-                            point.lower_band
-                        }?;
-                        Some([point.time, value])
-                    })
-                    .collect::<Vec<_>>();
-                if !points.is_empty() {
-                    plot_ui.line(
-                        Line::new(name, PlotPoints::from(points))
-                            .color(color)
-                            .width(1.0)
-                            .allow_hover(false),
-                    );
-                }
-            }
-
-            let bullish_entries = visible_points
-                .iter()
-                .filter(|point| point.bull_entry)
-                .map(|point| [point.time, point.low])
-                .collect::<Vec<_>>();
-            if !bullish_entries.is_empty() {
-                plot_ui.points(
-                    Points::new("Reversal alcista", PlotPoints::from(bullish_entries))
-                        .shape(MarkerShape::Up)
-                        .radius(8.0)
-                        .color(REVERSAL_BAND),
-                );
-            }
-            let bearish_entries = visible_points
-                .iter()
-                .filter(|point| point.bear_entry)
-                .map(|point| [point.time, point.high])
-                .collect::<Vec<_>>();
-            if !bearish_entries.is_empty() {
-                plot_ui.points(
-                    Points::new("Reversal bajista", PlotPoints::from(bearish_entries))
-                        .shape(MarkerShape::Down)
-                        .radius(8.0)
-                        .color(REVERSAL_BAND),
-                );
-            }
-
-            let last_time = bars
-                .last()
-                .map(|bar| bar.candle.timestamp_ms as f64 / 1_000.0)
-                .unwrap_or_default();
-            for (trade_index, trade) in reversal.trades.iter().enumerate() {
-                let end_time = trade.exit_time.unwrap_or(last_time + half_bar_width);
-                if let Some(point) = visible_points
-                    .iter()
-                    .find(|point| point.time == trade.entry_time)
-                {
-                    let (direction, label_position, anchor) = match trade.side {
-                        ReversalSide::Bull => {
-                            let offset = (point.high - point.low)
-                                .max(point.low.abs() * 0.0001)
-                                .max(1e-9);
-                            (
-                                "ALCISTA",
-                                PlotPoint::new(point.time, point.low - offset),
-                                egui::Align2::CENTER_TOP,
-                            )
-                        }
-                        ReversalSide::Bear => {
-                            let offset = (point.high - point.low)
-                                .max(point.high.abs() * 0.0001)
-                                .max(1e-9);
-                            (
-                                "BAJISTA",
-                                PlotPoint::new(point.time, point.high + offset),
-                                egui::Align2::CENTER_BOTTOM,
-                            )
-                        }
-                    };
-                    let rsi = trade
-                        .rsi
-                        .map_or_else(|| "—".to_owned(), |value| format!("{value:.1}"));
-                    let stop = trade
-                        .stop
-                        .map_or_else(|| "—".to_owned(), |value| value.to_string());
-                    let mut label = format!(
-                        "{direction} · RSI {rsi} (bucket {})\nEntrada {} · TP {} · SL {stop}",
-                        trade.rsi_bucket, trade.entry_price, trade.target,
-                    );
-                    if let Some(probability) = trade.win_probability_pct {
-                        label.push_str(&format!("\nProb. histórica {probability}%"));
-                    }
-                    if let Some(is_win) = trade.is_win {
-                        label.push_str(if is_win {
-                            "\nResultado: ganada"
-                        } else {
-                            "\nResultado: perdida"
-                        });
-                    }
-                    plot_ui.text(
-                        Text::new(
-                            format!("reversal-signal-info-{chart_id}-{trade_index}"),
-                            label_position,
-                            label,
-                        )
-                        .color(Color32::WHITE)
-                        .anchor(anchor),
-                    );
-                }
-                if end_time < *x_bounds.start() || trade.entry_time > *x_bounds.end() {
-                    continue;
-                }
-                let target_color = VOLUME;
-                plot_ui.line(
-                    Line::new(
-                        format!("reversal-target-{chart_id}-{trade_index}"),
-                        PlotPoints::from(vec![
-                            [trade.entry_time, trade.target],
-                            [end_time, trade.target],
-                        ]),
-                    )
-                    .color(target_color)
-                    .width(1.0)
-                    .style(LineStyle::dashed_dense())
-                    .allow_hover(false),
-                );
-                if let Some(stop) = trade.stop {
-                    plot_ui.line(
-                        Line::new(
-                            format!("reversal-stop-{chart_id}-{trade_index}"),
-                            PlotPoints::from(vec![[trade.entry_time, stop], [end_time, stop]]),
-                        )
-                        .color(REVERSAL_BEAR)
-                        .width(1.0)
-                        .style(LineStyle::dashed_dense())
-                        .allow_hover(false),
-                    );
-                }
-            }
         }
     });
+}
+
+fn add_wave_fills(plot_ui: &mut PlotUi<'_>, chart_id: u64, points: &[WavePoint]) {
+    let channel = points
+        .iter()
+        .filter_map(|point| Some((point.time, point.lower_band?, point.upper_band?)))
+        .collect::<Vec<_>>();
+    if channel.len() > 1 {
+        let xs = channel.iter().map(|point| point.0).collect::<Vec<_>>();
+        let lower = channel.iter().map(|point| point.1).collect::<Vec<_>>();
+        let upper = channel.iter().map(|point| point.2).collect::<Vec<_>>();
+        plot_ui.add(
+            FilledArea::new(format!("wave-channel-fill-{chart_id}"), &xs, &lower, &upper)
+                .fill_color(Color32::from_rgba_unmultiplied(105, 105, 105, 16))
+                .allow_hover(false),
+        );
+    }
+
+    add_wave_squeeze_fill(plot_ui, chart_id, points, true);
+    add_wave_squeeze_fill(plot_ui, chart_id, points, false);
+}
+
+fn add_wave_squeeze_fill(
+    plot_ui: &mut PlotUi<'_>,
+    chart_id: u64,
+    points: &[WavePoint],
+    is_upper: bool,
+) {
+    let mut run = Vec::new();
+    let mut squeeze_active = None;
+    let mut run_index = 0;
+
+    for point in points {
+        let boundaries = if is_upper {
+            point.upper_band.zip(point.squeeze_upper)
+        } else {
+            point.squeeze_lower.zip(point.lower_band)
+        };
+        let Some((lower, upper)) = boundaries else {
+            add_wave_squeeze_run(
+                plot_ui,
+                chart_id,
+                &run,
+                squeeze_active.unwrap_or(false),
+                is_upper,
+                run_index,
+            );
+            run.clear();
+            squeeze_active = None;
+            run_index += 1;
+            continue;
+        };
+        if squeeze_active.is_some_and(|active| active != point.squeeze_active) {
+            add_wave_squeeze_run(
+                plot_ui,
+                chart_id,
+                &run,
+                squeeze_active.unwrap_or(false),
+                is_upper,
+                run_index,
+            );
+            run_index += 1;
+            run.clear();
+        }
+        squeeze_active = Some(point.squeeze_active);
+        run.push((point.time, lower, upper));
+    }
+
+    add_wave_squeeze_run(
+        plot_ui,
+        chart_id,
+        &run,
+        squeeze_active.unwrap_or(false),
+        is_upper,
+        run_index,
+    );
+}
+
+fn add_wave_squeeze_run(
+    plot_ui: &mut PlotUi<'_>,
+    chart_id: u64,
+    run: &[(f64, f64, f64)],
+    squeeze_active: bool,
+    upper: bool,
+    run_index: usize,
+) {
+    if run.len() < 2 {
+        return;
+    }
+
+    let xs = run.iter().map(|point| point.0).collect::<Vec<_>>();
+    let lower = run.iter().map(|point| point.1).collect::<Vec<_>>();
+    let upper_values = run.iter().map(|point| point.2).collect::<Vec<_>>();
+    let color = if squeeze_active {
+        Color32::from_rgba_unmultiplied(220, 220, 220, 32)
+    } else {
+        Color32::from_rgba_unmultiplied(105, 105, 105, 24)
+    };
+    let side = if upper { "upper" } else { "lower" };
+    plot_ui.add(
+        FilledArea::new(
+            format!("wave-squeeze-{side}-{chart_id}-{run_index}"),
+            &xs,
+            &lower,
+            &upper_values,
+        )
+        .fill_color(color)
+        .allow_hover(false),
+    );
 }
 
 fn format_live_price(price: f64) -> String {

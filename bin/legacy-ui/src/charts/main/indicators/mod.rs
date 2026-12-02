@@ -1,7 +1,7 @@
 use crate::{charts::MainIndicatorData, market::BarSnapshot};
 
 mod ema;
-mod reversal;
+mod wave;
 
 pub(super) use ema::{EMA_55_PERIOD, EMA_200_PERIOD};
 
@@ -14,6 +14,6 @@ pub(super) fn calculate(bars: &[BarSnapshot]) -> MainIndicatorData {
     MainIndicatorData {
         ema_55: ema::points(&samples, EMA_55_PERIOD).into(),
         ema_200: ema::points(&samples, EMA_200_PERIOD).into(),
-        reversal: reversal::calculate(bars),
+        wave: wave::calculate(bars),
     }
 }
