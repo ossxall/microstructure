@@ -2,8 +2,6 @@
 
 import math
 
-from strategy.ohlcv import normalize_ohlcv_values
-
 
 def normalize_candle(
     open_time,
@@ -20,9 +18,19 @@ def normalize_candle(
     is_closed=False,
     source="rest",
 ):
-    op, hi, lo, cl, vol = normalize_ohlcv_values(
-        open_price, high, low, close_price, volume
+    op, hi, lo, cl, vol = (
+        float(open_price),
+        float(high),
+        float(low),
+        float(close_price),
+        float(volume),
     )
+    if not all(math.isfinite(value) for value in (op, hi, lo, cl, vol)):
+        raise ValueError("La vela contiene valores no finitos")
+    if hi < max(op, lo, cl) or lo > min(op, hi, cl):
+        raise ValueError("OHLC inconsistente")
+    if vol < 0:
+        raise ValueError("El volumen no puede ser negativo")
     extra_values = [
         float(quote_volume),
         float(taker_buy_base),

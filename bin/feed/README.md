@@ -1,62 +1,76 @@
-# Feed collector
+# Binance USDⓈ-M OHLCV feed
 
-Paquete del colector OHLCV de Binance USDⓈ-M Futures.
+`bin/feed` recoge velas de Binance USDⓈ-M Futures, las guarda en SQLite y
+ofrece historial HTTP y actualizaciones WebSocket.
 
-## Módulos
+## Fuente y resampling
 
-- `config.py`: configuración `FEED_*` y utilidades de fechas/intervalos.
-- `state.py`: estado compartido y sincronización entre trabajadores.
-- `candles.py`: validación y normalización de velas.
-- `database.py`: persistencia SQLite y comprobaciones de salud de la base.
-- `rest.py`: backfill, descarga REST y reparación de huecos.
-- `websocket.py`: flujo en tiempo real, watchdog y reconexión.
-- `status.py`: endpoints JSON `/live/feed/health` y `/live/feed/status`.
-- `chart.py`: gráfico Plotly con las últimas 100 velas OHLCV.
-- `app.py` / `cli.py`: ciclo de vida y puntos de entrada.
+El feed consume **siempre velas de 1 minuto** desde Binance REST y el stream
+`@kline_1m`. Los timeframes superiores se resamplean localmente desde esas
+velas; no se solicitan intervalos mayores a Binance. `FEED_INTERVAL` se ignora
+intencionalmente para preservar esta regla.
 
-## SQLite
+Cada proceso recoge un solo símbolo, definido por `FEED_SYMBOL` (por defecto
+`BTCUSDT`). Las peticiones deben usar ese símbolo. Para servir otro, configura
+otro proceso/base de datos con su propio `FEED_SYMBOL`.
 
-`live/db/sqlite_config.py` centraliza la apertura de todas las bases SQLite de
-`/live`, incluidas las conexiones de solo lectura. `feed.db` usa WAL y comprueba
-al iniciar que SQLite haya devuelto `wal`. Las conexiones del colector usan
-`synchronous=NORMAL` porque las velas pueden recuperarse desde REST, un
-`busy_timeout` de 5 s, claves foráneas activadas, autocheckpoint cada 1000
-páginas y un objetivo de truncado del WAL de 64 MiB. El límite del WAL no es
-duro y depende de que el checkpoint pueda completarse.
+## Endpoints
 
-Antes de iniciar el colector, se valida en solo lectura la integridad SQLite y
-el esquema de `candles`, `collector_state`, sus columnas, tipos, claves e índices.
-Una base incompatible detiene el arranque con un error; el colector no crea
-tablas encima de una base parcial ni borra datos automáticamente.
+Por defecto, el servicio escucha en `127.0.0.1:8788`.
 
-Al borrar y recrear `feed.db`, el colector vuelve a aplicar esta política al
-iniciar. El archivo eliminado también contenía las velas persistidas.
+### Historial HTTP
 
-## Recuperación tras reinicio
+```text
+GET /live/feed/klines?symbol=BTCUSDT&timeframe=5m&limit=500
+```
 
-Con una base existente, el backfill inicial repara todos los huecos históricos
-detectados, vuelve a comprobar el primero pendiente después de cada descarga y
-termina solapando las últimas diez velas para recuperar el tramo reciente. Si
-una descarga no reduce el primer hueco, el backfill queda en estado de error en
-vez de declararse completo o repetir indefinidamente el mismo rango.
+`symbol` y `timeframe` son obligatorios; `limit` es opcional y por defecto es
+500 (rango permitido: 1–1500). Timeframes soportados: `1m`, `3m`, `5m`, `15m`,
+`30m`, `1h`, `2h`, `4h`, `6h`, `8h`, `12h`, `1d`, `3d`, `1w` y `1M`.
+
+La respuesta contiene `symbol`, `timeframe`, `count` y `candles`, en orden
+cronológico ascendente. Cada vela incluye tiempos Unix en milisegundos,
+OHLCV, volúmenes de cotización, operaciones, taker-buy y `is_closed`. Las
+velas resampleadas solo se marcan cerradas cuando están presentes y cerradas
+todas sus velas fuente de 1 minuto.
+
+### Vela viva WebSocket
+
+```text
+ws://127.0.0.1:8788/live/feed/ws?symbol=BTCUSDT&timeframe=5m
+```
+
+Al conectar se envía un mensaje `snapshot` y, ante cada actualización de la
+fuente de 1 minuto, mensajes `candle` con la vela del timeframe solicitado:
+
+```json
+{"type":"candle","symbol":"BTCUSDT","timeframe":"5m","data":{"open_time":0,"close_time":299999,"open":1,"high":2,"low":1,"close":2,"volume":3,"quote_volume":3,"trades":1,"taker_buy_base":1,"taker_buy_quote":1,"source_candles":5,"is_closed":true}}
+```
+
+### Diagnóstico
+
+- `GET /live/feed/health`
+- `GET /live/feed/status`
+- `GET /live/feed/chart` (requiere Plotly)
 
 ## Ejecución
 
-Desde el directorio `live/`:
+Instala el entorno virtual y sus dependencias:
 
 ```bash
-python -m feed
+bin/feed/install.sh
 ```
 
-`live/feed.py` se conserva como launcher compatible. `config.dev.yaml` contiene
-la base común; `APP_ENV=dev` la usa directamente y `APP_ENV=prod` aplica encima
-los overrides de `config.prod.yaml`. Las variables ya exportadas en el proceso
-tienen prioridad. Además, cada perfil carga solo los secretos requeridos por el
-servicio desde `live/.env.dev` o `live/.env.prod`. `.env.example` es una plantilla
-y no se carga. Docker Compose pasa `APP_ENV` al contenedor.
+Después inicia el servicio desde la raíz del repositorio:
 
-Los endpoints locales son `http://127.0.0.1:8787/live/feed/health` y
-`http://127.0.0.1:8787/live/feed/status`. El gráfico interactivo se sirve en
-`http://127.0.0.1:8787/live/feed/chart`. Las rutas anteriores `/health` y
-`/status` se conservan como alias. En Docker Compose el puerto solo se publica
-en la interfaz local del host.
+```bash
+bin/feed/.venv/bin/python bin/feed/run.py
+```
+
+El instalador permite elegir intérprete con `PYTHON` y la ubicación del entorno
+con `FEED_VENV`.
+
+Configuración principal: `FEED_SYMBOL`, `FEED_DB_PATH`, `FEED_START_DATE`,
+`FEED_STATUS_HOST` y `FEED_STATUS_PORT`. El host por defecto solo acepta
+conexiones locales; antes de exponerlo en red, limita el acceso mediante la
+configuración de red correspondiente.

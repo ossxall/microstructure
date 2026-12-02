@@ -22,6 +22,7 @@ from .config import (
     utc_iso,
 )
 from .database import save_candle, set_state
+from .live import LIVE_HUB
 from .state import STATE
 
 
@@ -57,6 +58,7 @@ def on_message(ws, message):
             source="websocket",
         )
         save_candle(candle)
+        LIVE_HUB.publish_source_update(candle)
         if candle["is_closed"]:
             logger.info(
                 "Vela cerrada %s %s close=%s",

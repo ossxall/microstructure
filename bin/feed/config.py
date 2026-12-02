@@ -8,7 +8,9 @@ REST_BASE_URL = "https://fapi.binance.com"
 WS_BASE_URL = "wss://fstream.binance.com/market/ws"
 
 SYMBOL = os.getenv("FEED_SYMBOL", "BTCUSDT").upper()
-INTERVAL = os.getenv("FEED_INTERVAL", "1m")
+# Binance is always consumed at 1m. Higher intervals are derived locally from
+# these source candles and must never change the upstream subscription.
+INTERVAL = "1m"
 DB_PATH = os.getenv("FEED_DB_PATH", "data/feed.db")
 START_DATE = os.getenv("FEED_START_DATE", "2026-08-01")
 
@@ -28,7 +30,7 @@ WS_STABLE_SECONDS = 60
 
 LOG_LEVEL = os.getenv("FEED_LOG_LEVEL", "INFO").upper()
 STATUS_HOST = os.getenv("FEED_STATUS_HOST", "127.0.0.1")
-STATUS_PORT = int(os.getenv("FEED_STATUS_PORT", "8787"))
+STATUS_PORT = int(os.getenv("FEED_STATUS_PORT", "8788"))
 STATUS_DB_PROBE_INTERVAL = max(
     1.0, float(os.getenv("FEED_STATUS_DB_PROBE_INTERVAL", "5"))
 )
@@ -38,7 +40,7 @@ STATUS_DB_TIMEOUT = max(
 STATUS_REQUEST_TIMEOUT = max(
     0.1, min(5.0, float(os.getenv("FEED_STATUS_REQUEST_TIMEOUT", "1")))
 )
-STATUS_MAX_CLIENTS = max(1, min(64, int(os.getenv("FEED_STATUS_MAX_CLIENTS", "8"))))
+STATUS_MAX_CLIENTS = max(1, min(64, int(os.getenv("FEED_STATUS_MAX_CLIENTS", "32"))))
 
 if not 1 <= STATUS_PORT <= 65535:
     raise ValueError("FEED_STATUS_PORT debe estar entre 1 y 65535")
@@ -78,3 +80,10 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(threadName)s: %(message)s",
 )
 logger = logging.getLogger("binance_collector")
+
+configured_interval = os.getenv("FEED_INTERVAL")
+if configured_interval and configured_interval != INTERVAL:
+    logger.warning(
+        "FEED_INTERVAL=%s se ignora: Binance se consume siempre en 1m",
+        configured_interval,
+    )

@@ -4,11 +4,7 @@ import sqlite3
 from datetime import datetime, timezone
 
 from .config import DB_PATH, INTERVAL, STATUS_DB_TIMEOUT, SYMBOL
-
-try:
-    from ..db.sqlite_config import connect_sqlite
-except ImportError:  # ejecución como paquete top-level desde live/
-    from db.sqlite_config import connect_sqlite
+from .sqlite_config import connect_sqlite
 
 CHART_CANDLE_LIMIT = 100
 CHART_ROUTE = "/live/feed/chart"
@@ -62,7 +58,7 @@ def render_ohlcv_chart():
         from plotly.subplots import make_subplots
     except ImportError as exc:
         raise ChartUnavailable(
-            "Falta Plotly; instala las dependencias de live/requirements.txt"
+            "Falta Plotly; instala bin/feed/requirements.txt"
         ) from exc
 
     rows = load_latest_candles()

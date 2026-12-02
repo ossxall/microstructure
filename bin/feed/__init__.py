@@ -1,1 +1,1 @@
-"""Colector live de velas Binance Futures."""
+"""Feed HTTP/WebSocket de velas Binance USDⓈ-M Futures."""

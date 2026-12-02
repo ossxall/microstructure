@@ -1,12 +1,15 @@
-"""Endpoint JSON de estado. Las peticiones solo leen la instantánea en memoria."""
+"""HTTP de historial/estado y WebSocket de velas vivas."""
 
+import base64
+import binascii
+import hashlib
 import json
 import os
 import threading
 import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from .chart import CHART_CANDLE_LIMIT, CHART_ROUTE, ChartUnavailable, render_ohlcv_chart
 from .config import (
@@ -33,12 +36,32 @@ from .config import (
     logger,
     utc_iso,
 )
+from .history import (
+    DEFAULT_HISTORY_LIMIT,
+    HistoryUnavailable,
+    InvalidHistoryRequest,
+    UnsupportedSymbol,
+    load_history,
+    validate_limit,
+    validate_symbol,
+    validate_timeframe,
+)
+from .live import LIVE_HUB, initial_live_message, serve_live_connection
 from .state import STATE
 
 HEALTH_ROUTE = "/live/feed/health"
 STATUS_ROUTE = "/live/feed/status"
+HISTORY_ROUTE = "/live/feed/klines"
+LIVE_WS_ROUTE = "/live/feed/ws"
 LEGACY_ROUTES = ("/health", "/status")
-STATUS_ROUTES = (HEALTH_ROUTE, STATUS_ROUTE, CHART_ROUTE, *LEGACY_ROUTES)
+STATUS_ROUTES = (
+    HEALTH_ROUTE,
+    STATUS_ROUTE,
+    HISTORY_ROUTE,
+    CHART_ROUTE,
+    *LEGACY_ROUTES,
+)
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
 def build_status_payload():
@@ -166,7 +189,13 @@ def build_status_payload():
             "status_endpoint": {
                 "host": STATUS_HOST,
                 "port": STATUS_PORT,
-                "routes": [HEALTH_ROUTE, STATUS_ROUTE, CHART_ROUTE],
+                "routes": [
+                    HEALTH_ROUTE,
+                    STATUS_ROUTE,
+                    HISTORY_ROUTE,
+                    LIVE_WS_ROUTE,
+                    CHART_ROUTE,
+                ],
                 "chart_candle_limit": CHART_CANDLE_LIMIT,
             },
             "rest": {
@@ -271,7 +300,7 @@ class _StatusHTTPServer(ThreadingHTTPServer):
 
 
 class _StatusHandler(BaseHTTPRequestHandler):
-    server_version = "feed-status/1.0"
+    server_version = "binance-feed/1.0"
 
     def setup(self):
         self.request.settimeout(STATUS_REQUEST_TIMEOUT)
@@ -303,7 +332,8 @@ class _StatusHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        path = urlparse(self.path).path
+        parsed_url = urlparse(self.path)
+        path = parsed_url.path
         if path == CHART_ROUTE:
             try:
                 html = render_ohlcv_chart()
@@ -328,13 +358,27 @@ class _StatusHandler(BaseHTTPRequestHandler):
                     pass
             return
 
+        if path == HISTORY_ROUTE:
+            self.handle_history(parsed_url.query)
+            return
+
+        if path == LIVE_WS_ROUTE:
+            self.handle_live_websocket(parsed_url.query)
+            return
+
         if path not in STATUS_ROUTES:
             try:
                 self.send_json(
                     404,
                     {
                         "error": "ruta no encontrada",
-                        "routes": [HEALTH_ROUTE, STATUS_ROUTE, CHART_ROUTE],
+                        "routes": [
+                            HEALTH_ROUTE,
+                            STATUS_ROUTE,
+                            HISTORY_ROUTE,
+                            LIVE_WS_ROUTE,
+                            CHART_ROUTE,
+                        ],
                         "aliases": list(LEGACY_ROUTES),
                     },
                 )
@@ -357,6 +401,125 @@ class _StatusHandler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
+    def _query_values(self, query, allowed):
+        values = parse_qs(query, keep_blank_values=True, strict_parsing=False)
+        unknown = set(values) - set(allowed)
+        if unknown:
+            raise InvalidHistoryRequest(
+                f"parámetros no reconocidos: {', '.join(sorted(unknown))}"
+            )
+        return values
+
+    @staticmethod
+    def _query_value(values, name, *, required=True, default=None):
+        items = values.get(name)
+        if items is None:
+            if required:
+                raise InvalidHistoryRequest(f"falta el parámetro {name}")
+            return default
+        if len(items) != 1 or not items[0]:
+            raise InvalidHistoryRequest(f"el parámetro {name} debe aparecer una vez")
+        return items[0]
+
+    def handle_history(self, query):
+        try:
+            values = self._query_values(query, {"symbol", "timeframe", "limit"})
+            symbol = validate_symbol(self._query_value(values, "symbol"))
+            timeframe = validate_timeframe(self._query_value(values, "timeframe"))
+            limit_value = self._query_value(
+                values,
+                "limit",
+                required=False,
+                default=DEFAULT_HISTORY_LIMIT,
+            )
+            limit = validate_limit(limit_value)
+            candles = load_history(symbol, timeframe, limit)
+            payload = {
+                "symbol": symbol,
+                "timeframe": timeframe,
+                "limit": limit,
+                "count": len(candles),
+                "candles": candles,
+            }
+            self.send_json(200, payload)
+        except UnsupportedSymbol as exc:
+            self.send_json(404, {"error": str(exc)})
+        except InvalidHistoryRequest as exc:
+            self.send_json(400, {"error": str(exc)})
+        except HistoryUnavailable as exc:
+            logger.warning("Historial OHLCV no disponible: %s", exc)
+            self.send_json(503, {"error": str(exc)})
+        except OSError:
+            pass
+        except Exception:  # noqa: BLE001 - convierte fallos en HTTP 500 controlado
+            logger.exception("Error atendiendo historial OHLCV")
+            try:
+                self.send_json(500, {"error": "no se pudo cargar el historial"})
+            except OSError:
+                pass
+
+    def handle_live_websocket(self, query):
+        try:
+            values = self._query_values(query, {"symbol", "timeframe"})
+            symbol = validate_symbol(self._query_value(values, "symbol"))
+            timeframe = validate_timeframe(self._query_value(values, "timeframe"))
+        except UnsupportedSymbol as exc:
+            self.send_json(404, {"error": str(exc)})
+            return
+        except InvalidHistoryRequest as exc:
+            self.send_json(400, {"error": str(exc)})
+            return
+
+        headers = {name.lower(): value for name, value in self.headers.items()}
+        connection_tokens = {
+            token.strip().lower()
+            for token in headers.get("connection", "").split(",")
+        }
+        key = headers.get("sec-websocket-key", "")
+        try:
+            decoded_key = base64.b64decode(key, validate=True)
+        except (ValueError, binascii.Error):
+            decoded_key = b""
+        if (
+            headers.get("upgrade", "").lower() != "websocket"
+            or "upgrade" not in connection_tokens
+            or headers.get("sec-websocket-version") != "13"
+            or len(decoded_key) != 16
+        ):
+            self.send_json(426, {"error": "se requiere WebSocket RFC 6455"})
+            return
+
+        accept = base64.b64encode(
+            hashlib.sha1((key + WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        try:
+            self.send_response(101, "Switching Protocols")
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", accept)
+            self.end_headers()
+            self.wfile.flush()
+        except OSError:
+            return
+
+        subscriber = LIVE_HUB.subscribe(symbol, timeframe)
+        try:
+            try:
+                initial = initial_live_message(symbol, timeframe)
+            except HistoryUnavailable as exc:
+                initial = json.dumps(
+                    {"type": "error", "error": str(exc)},
+                    separators=(",", ":"),
+                )
+            serve_live_connection(
+                self.connection,
+                subscriber,
+                initial,
+                STATE.stop_event,
+            )
+        finally:
+            LIVE_HUB.unsubscribe(subscriber)
+
 
 def start_status_server():
     server = _StatusHTTPServer(
@@ -374,6 +537,18 @@ def start_status_server():
         STATUS_HOST,
         STATUS_PORT,
         HEALTH_ROUTE,
+    )
+    logger.info(
+        "Historial OHLCV disponible en http://%s:%s%s",
+        STATUS_HOST,
+        STATUS_PORT,
+        HISTORY_ROUTE,
+    )
+    logger.info(
+        "Vela viva WebSocket disponible en ws://%s:%s%s",
+        STATUS_HOST,
+        STATUS_PORT,
+        LIVE_WS_ROUTE,
     )
     logger.info(
         "Gráfico OHLCV disponible en http://%s:%s%s",

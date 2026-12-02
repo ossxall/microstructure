@@ -16,28 +16,16 @@ from .config import (
 )
 from .state import STATE, update_diagnostics
 
-try:
-    from ..db.sqlite_config import (
-        SQLiteSchemaError,
-        connect_sqlite,
-        sqlite_user_tables,
-        validate_index,
-        validate_index_set,
-        validate_no_views_or_triggers,
-        validate_quick_check,
-        validate_table,
-    )
-except ImportError:  # ejecución como paquete top-level desde live/
-    from db.sqlite_config import (
-        SQLiteSchemaError,
-        connect_sqlite,
-        sqlite_user_tables,
-        validate_index,
-        validate_index_set,
-        validate_no_views_or_triggers,
-        validate_quick_check,
-        validate_table,
-    )
+from .sqlite_config import (
+    SQLiteSchemaError,
+    connect_sqlite,
+    sqlite_user_tables,
+    validate_index,
+    validate_index_set,
+    validate_no_views_or_triggers,
+    validate_quick_check,
+    validate_table,
+)
 
 
 FEED_TABLES = {"candles", "collector_state"}
