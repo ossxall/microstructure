@@ -1,0 +1,93 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: feed-binance-btcusdt
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: feed-binance-btcusdt
+  template:
+    metadata:
+      labels:
+        app: feed-binance-btcusdt
+        source: binance
+        symbol: btcusdt
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 20
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: feed
+          image: microstructure/feed:latest
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: FEED_SOURCE
+              value: binance
+            - name: FEED_SYMBOL
+              value: BTCUSDT
+            - name: FEED_DB_PATH
+              value: /data/feed.db
+            - name: FEED_START_DATE
+              value: "2026-11-01"
+            - name: FEED_STATUS_HOST
+              value: 0.0.0.0
+            - name: FEED_STATUS_PORT
+              value: "8788"
+          ports:
+            - name: http
+              containerPort: 8788
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: feed-binance-btcusdt
+spec:
+  type: ClusterIP
+  selector:
+    app: feed-binance-btcusdt
+  ports:
+    - name: http
+      port: 8788
+      targetPort: http
+      protocol: TCP

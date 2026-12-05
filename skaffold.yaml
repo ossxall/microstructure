@@ -56,6 +56,18 @@ build:
               - exec "$SKAFFOLD_WORK_DIR/infra/k8s/dev/load-image.sh"
             os:
               - linux
+    - image: microstructure/feed
+      context: .
+      docker:
+        dockerfile: bin/legacy-feed/Dockerfile
+      hooks:
+        after:
+          - command:
+              - bash
+              - -c
+              - exec "$SKAFFOLD_WORK_DIR/infra/k8s/dev/load-image.sh"
+            os:
+              - linux
 manifests:
   kustomize:
     paths:

@@ -7,6 +7,8 @@ resources:
   - aggregator-storage.yaml
   - merger.yaml
   - server-pdb.yaml
+  - feed-binance-btcusdt.yaml
+  - feed-binance-adausdt.yaml
 configMapGenerator:
   - name: ingestor-binance-config
     files:
@@ -38,6 +40,8 @@ images:
     newName: registry.example.com/microstructure/ingestor
   - name: microstructure/aggregator
     newName: registry.example.com/microstructure/aggregator
+  - name: microstructure/feed
+    newName: registry.example.com/microstructure/feed
 patches:
   - target:
       kind: Deployment

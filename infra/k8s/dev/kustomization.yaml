@@ -6,6 +6,7 @@ resources:
   - aggregator-storage.yaml
   - aggregator-binance-btcusdt-5m-deployment.yaml
   - aggregator-hyperliquid-btc-5m-deployment.yaml
+  - feed-binance-btcusdt.yaml
   - merger.yaml
 configMapGenerator:
   - name: merger-config
