@@ -1,33 +1,28 @@
 #!/usr/bin/env python3
-"""Dashboard 3D de precio relativo usando aggTrades de Binance USDⓈ-M.
+"""Dashboard 3D de precio relativo usando el feed compartido de Bars.
 
-Los aggTrades se descargan del endpoint de USDⓈ-M Futures y se guardan en la
-SQLite compartida ticks_<SYMBOL>.db de ../. El precio y el volumen se agrupan
-en velas UTC de 5 minutos para calcular los indicadores.
+El feed único mantiene el historial y la Bar live de 5 minutos de /server.
+Este dashboard y los demás modelos leen el mismo snapshot local.
 El panel OHLCV usa de fondo un heatmap con el puntaje barato menos el caro.
 
 Ejes: X = z-score, Y = percentil móvil de 24 h, Z = RSI(14).
 Color: número de condiciones de precio relativamente barato (0-5).
 Tamaño: volumen relativo frente a las 20 velas anteriores.
 
-La API de aggTrades permite recuperar aproximadamente las últimas 48 horas;
-por eso el percentil y la referencia de soporte usan esa ventana disponible,
-no un año de datos. Las métricas son heurísticas, no una recomendación.
+El feed conserva las últimas 576 Bars recibidas. Las métricas son heurísticas
+retrospectivas, no una recomendación.
 
 Ejecutar: python bin/3d/cheap/cheap.py --symbol BTCUSDT
 Abrir:    http://127.0.0.1:8052
-Instalar: pip install requests numpy dash plotly
+Instalar: pip install -r bin/3d/requirements.txt
 """
 
 import argparse
 import math
+import os
 import re
-import sqlite3
-import sys
-import threading
 import time
 from datetime import datetime, timezone
-from pathlib import Path
 
 import numpy as np
 import plotly.graph_objects as go
@@ -35,22 +30,11 @@ import requests
 from dash import Dash, Input, Output, dcc, html
 from plotly.subplots import make_subplots
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from collector_utils import (  # noqa: E402
-    DB_PRUNE_ACTIVE_INTERVAL,
-    DB_PRUNE_IDLE_INTERVAL,
-    DB_RETENTION_MS,
-    prune_old_ticks,
-    wait_for_retry,
-)
-
-URL = "https://fapi.binance.com/fapi/v1/aggTrades"
+FEED_ENDPOINT = "/bars"
+DEFAULT_FEED_URL = "http://127.0.0.1:8059"
+SOURCE = "binance"
+TIMEFRAME = "5m"
 BAR_MS = 5 * 60_000
-HOUR_MS = 60 * 60_000
-HISTORY_MS = 48 * HOUR_MS
-MAX_RESUME_MS = 47 * HOUR_MS
-STALE_MS = 5 * 60_000
-REQUEST_PAUSE = 0.6
 
 WINDOW_PERCENTILE = 288  # 24 h de velas de 5 minutos
 WINDOW_ZSCORE = 50
@@ -74,241 +58,77 @@ def now_ms():
     return int(time.time() * 1000)
 
 
-def load_bars(db_path, start_ms):
-    """Agrega los ticks guardados a velas de 5m, incluyendo el lado agresor."""
-    with sqlite3.connect(db_path, timeout=10) as db:
-        db.execute("PRAGMA busy_timeout=10000")
-        return _load_bars_from_connection(db, start_ms)
-
-
-class TickCollector:
-    """Descarga aggTrades, conserva el historial y publica velas recientes."""
-
-    def __init__(self, symbol, db_path):
-        self.symbol = symbol
-        self.db_path = db_path
-        self.db = None
-        self.bars = {}
-        self.lock = threading.Lock()
-        self.next_id = None
-        self.last_ts = None
-        self.loading = True
-        self.error = None
-        self.session = requests.Session()
-        self.next_db_prune = 0.0
-
-    def _get(self, **params):
-        params.update(symbol=self.symbol, limit=1000)
-        while True:
-            response = self.session.get(URL, params=params, timeout=15)
-            if response.status_code in (418, 429):
-                wait_for_retry(response.headers.get("Retry-After"))
-                continue
-            if not response.ok:
-                raise RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")
-            time.sleep(REQUEST_PAUSE)
-            return response.json()
-
-    def _open_db(self):
-        db = sqlite3.connect(self.db_path, timeout=30)
+def parse_server_bars(history):
+    """Convierte el esquema serializado de /server al formato del dashboard."""
+    bars = []
+    for index, source_bar in enumerate(history):
         try:
-            db.execute("PRAGMA journal_mode=WAL")
-            db.execute("PRAGMA busy_timeout=30000")
-            db.execute(
-                """CREATE TABLE IF NOT EXISTS ticks (
-                    a INTEGER PRIMARY KEY,
-                    T INTEGER NOT NULL,
-                    p REAL NOT NULL,
-                    q REAL NOT NULL,
-                    m INTEGER NOT NULL
-                )"""
+            timestamp = int(source_bar["timestamp"])
+            price_scale = int(source_bar["header"]["price_scale"])
+            quantity_scale = int(source_bar["header"]["quantity_scale"])
+            price_divisor = 10 ** price_scale
+            quantity_divisor = 10 ** quantity_scale
+            price = source_bar["price"]
+            volume_flow = source_bar["volume_flow"]
+            bars.append(
+                {
+                    "time": timestamp,
+                    "open": int(price["open"]) / price_divisor,
+                    "high": int(price["high"]) / price_divisor,
+                    "low": int(price["low"]) / price_divisor,
+                    "close": int(price["close"]) / price_divisor,
+                    "volume": int(volume_flow["total_qty"]) / quantity_divisor,
+                    "buy": int(volume_flow["buy_qty"]) / quantity_divisor,
+                    "sell": int(volume_flow["sell_qty"]) / quantity_divisor,
+                }
             )
-            db.execute("CREATE INDEX IF NOT EXISTS idx_ticks_T ON ticks (T)")
-            db.execute("BEGIN")
-            latest = db.execute(
-                "SELECT a, T FROM ticks ORDER BY a DESC LIMIT 1"
-            ).fetchone()
-            bars = _load_bars_from_connection(db, now_ms() - HISTORY_MS)
-            db.commit()
-        except Exception:
-            try:
-                db.rollback()
-            finally:
-                db.close()
-            raise
-
-        self.db = db
-        with self.lock:
-            self.bars = {bar["time"]: bar for bar in bars}
-            self.next_id = latest[0] + 1 if latest else None
-            self.last_ts = latest[1] if latest else None
-
-    def _close_db(self):
-        db, self.db = self.db, None
-        if db is not None:
-            try:
-                db.close()
-            except sqlite3.Error:
-                pass
-
-    def _prune_db_if_due(self):
-        now = time.monotonic()
-        if now < self.next_db_prune:
-            return
-        deleted = prune_old_ticks(self.db, now_ms() - DB_RETENTION_MS)
-        interval = DB_PRUNE_ACTIVE_INTERVAL if deleted else DB_PRUNE_IDLE_INTERVAL
-        self.next_db_prune = time.monotonic() + interval
-
-    def _add(self, trades):
-        # Avanzar el cursor solo después de persistir los datos.
-        with self.db:
-            self.db.executemany(
-                "INSERT OR IGNORE INTO ticks VALUES (?, ?, ?, ?, ?)",
-                [
-                    (t["a"], t["T"], float(t["p"]), float(t["q"]), int(t["m"]))
-                    for t in trades
-                ],
-            )
-        with self.lock:
-            for trade in trades:
-                bucket = trade["T"] // BAR_MS * BAR_MS
-                price, quantity = float(trade["p"]), float(trade["q"])
-                bar = self.bars.setdefault(
-                    bucket,
-                    {
-                        "time": bucket,
-                        "open_id": None,
-                        "close_id": None,
-                        "open": None,
-                        "close": None,
-                        "high": float("-inf"),
-                        "low": float("inf"),
-                        "volume": 0.0,
-                        "buy": 0.0,
-                        "sell": 0.0,
-                    },
-                )
-                bar["high"] = max(bar["high"], price)
-                bar["low"] = min(bar["low"], price)
-                bar["volume"] += quantity
-                if trade["m"]:
-                    bar["sell"] += quantity
-                else:
-                    bar["buy"] += quantity
-                if bar["open_id"] is None or trade["a"] < bar["open_id"]:
-                    bar["open_id"], bar["open"] = trade["a"], price
-                if bar["close_id"] is None or trade["a"] > bar["close_id"]:
-                    bar["close_id"], bar["close"] = trade["a"], price
-            cutoff = (now_ms() - HISTORY_MS) // BAR_MS * BAR_MS
-            for bucket in [key for key in self.bars if key < cutoff]:
-                del self.bars[bucket]
-            self.next_id = trades[-1]["a"] + 1
-            self.last_ts = trades[-1]["T"]
-
-    def _find_start(self):
-        cursor = now_ms() - HISTORY_MS
-        while cursor < now_ms():
-            trades = self._get(startTime=cursor, endTime=cursor + HOUR_MS - 1)
-            if trades:
-                self._add(trades)
-                return
-            cursor += HOUR_MS
-
-    def run(self):
-        while True:
-            try:
-                if self.db is None:
-                    self._open_db()
-                self._prune_db_if_due()
-                if self.next_id is None or self.last_ts < now_ms() - MAX_RESUME_MS:
-                    self.loading = True
-                    self.next_id = None
-                    self._find_start()
-                    if self.next_id is None:
-                        time.sleep(5)
-                        continue
-                trades = self._get(fromId=self.next_id)
-                if trades:
-                    self._add(trades)
-                if len(trades) < 1000:
-                    self.loading = False
-                    time.sleep(2)
-                self.error = None
-            except sqlite3.Error as exc:
-                self._close_db()
-                self.error = str(exc)
-                print("Error SQLite:", exc)
-                time.sleep(10)
-            except Exception as exc:
-                self.error = str(exc)
-                print("Error descargando aggTrades:", exc)
-                time.sleep(10)
-
-    def snapshot(self, start_ms):
-        with self.lock:
-            return [
-                dict(bar)
-                for bucket, bar in sorted(self.bars.items())
-                if bucket >= start_ms
-            ]
-
-    def status(self):
-        if self.error:
-            return f"error: {self.error[:100]}"
-        if self.loading or self.last_ts is None:
-            return "cargando historial"
-        if now_ms() - self.last_ts > STALE_MS:
-            return "aggTrades atrasados"
-        return "en vivo"
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Bar /server inválida en posición {index}") from exc
+    return bars
 
 
-def _load_bars_from_connection(db, start_ms):
-    """Agrega velas usando una conexión SQLite ya abierta."""
-    bars = {}
-    rows = db.execute(
-        """
-        SELECT (T / ?) * ? AS bucket, p, SUM(q),
-               SUM(CASE WHEN m = 0 THEN q ELSE 0 END),
-               SUM(CASE WHEN m = 1 THEN q ELSE 0 END),
-               MIN(a), MAX(a)
-        FROM ticks
-        WHERE T >= ?
-        GROUP BY bucket, p
-        ORDER BY bucket, MIN(a)
-        """,
-        (BAR_MS, BAR_MS, start_ms),
-    )
-    for bucket, price, volume, buy, sell, first_id, last_id in rows:
-        bar = bars.setdefault(
-            bucket,
-            {
-                "time": bucket,
-                "open_id": None,
-                "close_id": None,
-                "open": None,
-                "close": None,
-                "high": float("-inf"),
-                "low": float("inf"),
-                "volume": 0.0,
-                "buy": 0.0,
-                "sell": 0.0,
-            },
-        )
-        price = float(price)
-        bar["high"] = max(bar["high"], price)
-        bar["low"] = min(bar["low"], price)
-        bar["volume"] += float(volume or 0)
-        bar["buy"] += float(buy or 0)
-        bar["sell"] += float(sell or 0)
-        if bar["open_id"] is None or first_id < bar["open_id"]:
-            bar["open_id"], bar["open"] = first_id, price
-        if bar["close_id"] is None or last_id > bar["close_id"]:
-            bar["close_id"], bar["close"] = last_id, price
-    return [bars[key] for key in sorted(bars)]
+def load_bars(session, feed_url, source, symbol):
+    """Lee un snapshot del feed local compartido por todos los dashboards."""
+    response = session.get(f"{feed_url.rstrip('/')}{FEED_ENDPOINT}", timeout=10)
+    response.raise_for_status()
+    payload = response.json()
+    if not isinstance(payload, dict):
+        raise ValueError("respuesta del feed debe ser un objeto JSON")
+    if not payload.get("success"):
+        raise RuntimeError(payload.get("message", "respuesta no exitosa del feed"))
+    try:
+        data = payload["data"]
+        history = data["bars"]
+    except (KeyError, TypeError) as exc:
+        raise ValueError("respuesta del feed sin data.bars") from exc
+    if not isinstance(data, dict):
+        raise ValueError("data del feed debe ser un objeto JSON")
+    if data.get("source") != source or data.get("symbol") != symbol:
+        raise ValueError("el feed compartido entrega otra serie")
+    if data.get("timeframe") != TIMEFRAME:
+        raise ValueError(f"el feed compartido no entrega Bars {TIMEFRAME}")
+    if not isinstance(history, list):
+        raise ValueError("data.bars del feed debe ser una lista")
+    return parse_server_bars(history), str(data.get("status", "estado desconocido"))
+
+
+def describe_latest_bar(bars, current_ms=None):
+    """Indica la antigüedad de la última Bar recibida, sin ocultarla por stale."""
+    if not bars:
+        return "sin Bars"
+    current_ms = now_ms() if current_ms is None else current_ms
+    age_minutes = max(0, (current_ms - bars[-1]["time"]) // 60_000)
+    if age_minutes >= 24 * 60:
+        age = f"{age_minutes // (24 * 60)}d {(age_minutes // 60) % 24}h"
+    elif age_minutes >= 60:
+        age = f"{age_minutes // 60}h {age_minutes % 60}m"
+    else:
+        age = f"{age_minutes}m"
+    return f"última Bar hace {age}"
 
 
 def calculate_indicators(bars):
-    """Calcula condiciones heurísticas de barato sobre las velas de aggTrades."""
+    """Calcula condiciones heurísticas de barato sobre Bars de /server."""
     if not bars:
         return []
 
@@ -489,7 +309,7 @@ def create_figure(bars, args, status):
         )
         figure.update_layout(
             title=(
-                f"{args.symbol} · precio barato 3D · aggTrades USDⓈ-M · "
+                f"{args.symbol} · precio barato 3D · Bars /server · "
                 f"{status}{warmup}"
             ),
             scene=dict(
@@ -523,7 +343,7 @@ def create_figure(bars, args, status):
         y=y,
         z=z,
         mode="markers",
-        name="Velas 5m",
+        name=f"Velas {TIMEFRAME}",
         customdata=customdata,
         marker=dict(
             size=sizes,
@@ -603,7 +423,7 @@ def create_figure(bars, args, status):
     figure.update_layout(
         title=(
             f"{args.symbol} · precio relativamente barato · "
-            f"aggTrades USDⓈ-M · velas 5m · {status}"
+            f"Bars /server · velas {TIMEFRAME} · {status}"
             f"<br><sup>Cierre {latest['close']:,.2f} USDT · "
             f"puntaje {latest['score']}/5 · percentil y soporte sobre 24 h</sup>"
         ),
@@ -744,15 +564,17 @@ def create_ohlcv_figure(bars, args, status):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Dashboard 3D de precio barato con aggTrades USDⓈ-M"
+        description="Dashboard 3D de precio barato con Bars servidos por /server"
     )
-    parser.add_argument("--symbol", default="BTCUSDT", help="símbolo del contrato USDⓈ-M")
+    parser.add_argument("--symbol", default="BTCUSDT", help="símbolo de mercado")
+    parser.add_argument("--source", default=SOURCE, help="fuente de mercado")
+    parser.add_argument(
+        "--feed-url",
+        default=os.getenv("BAR_FEED_URL", DEFAULT_FEED_URL),
+        help="URL base del feed compartido (o variable BAR_FEED_URL)",
+    )
     parser.add_argument("--port", type=int, default=8052)
     parser.add_argument("--refresh", type=int, default=15, help="refresco en segundos")
-    parser.add_argument(
-        "--db",
-        help="SQLite compartida (por defecto ../ticks_<SYMBOL>.db)",
-    )
     args = parser.parse_args()
     if not 1 <= args.refresh <= 3600:
         parser.error("--refresh debe estar entre 1 y 3600 segundos")
@@ -761,11 +583,10 @@ def main():
     args.symbol = args.symbol.upper()
     if not re.fullmatch(r"[A-Z0-9]{1,30}", args.symbol):
         parser.error("--symbol solo puede contener letras ASCII y números")
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", args.source):
+        parser.error("--source solo puede contener letras, números, guion y guion bajo")
 
-    db_path = args.db or Path(__file__).resolve().parents[1] / f"ticks_{args.symbol}.db"
-    collector = TickCollector(args.symbol, db_path)
-    threading.Thread(target=collector.run, daemon=True).start()
-
+    session = requests.Session()
     app = Dash(__name__)
     app.title = f"{args.symbol} · Precio barato 3D"
     app.layout = html.Div(
@@ -794,11 +615,20 @@ def main():
         Input("clock", "n_intervals"),
     )
     def update(_):
-        end_ms = now_ms()
-        bars = collector.snapshot(end_ms - HISTORY_MS)
-        status = collector.status()
-        if collector.loading and bars:
-            status += f" · {len(bars)} velas recuperadas"
+        try:
+            bars, feed_status = load_bars(
+                session,
+                args.feed_url,
+                args.source,
+                args.symbol,
+            )
+            status = (
+                f"{args.source} · feed compartido {TIMEFRAME} · "
+                f"{len(bars)} Bars · {feed_status} · {describe_latest_bar(bars)}"
+            )
+        except (requests.RequestException, RuntimeError, ValueError) as exc:
+            bars = []
+            status = f"error feed compartido: {str(exc)[:100]}"
         return (
             create_figure(bars, args, status),
             create_ohlcv_figure(bars, args, status),

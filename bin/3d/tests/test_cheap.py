@@ -1,75 +1,81 @@
-import sqlite3
-import tempfile
 import unittest
-from contextlib import closing
-from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 from cheap.cheap import (
     BAR_MS,
-    TickCollector,
     calculate_indicators,
     create_figure,
     create_ohlcv_figure,
+    describe_latest_bar,
     load_bars,
-    now_ms,
+    parse_server_bars,
 )
 
 
 class CheapChartTests(unittest.TestCase):
-    def test_load_bars_aggregates_price_and_aggressor_from_aggtrades(self):
-        with tempfile.TemporaryDirectory() as directory:
-            db_path = Path(directory) / "ticks.db"
-            with closing(sqlite3.connect(db_path)) as db, db:
-                db.execute(
-                    "CREATE TABLE ticks "
-                    "(a INTEGER PRIMARY KEY, T INTEGER, p REAL, q REAL, m INTEGER)"
-                )
-                db.executemany(
-                    "INSERT INTO ticks VALUES (?, ?, ?, ?, ?)",
-                    [
-                        (1, 10_000, 100.0, 2.0, 0),
-                        (2, 20_000, 101.0, 3.0, 1),
-                        (3, 30_000, 99.0, 4.0, 1),
-                        (4, BAR_MS, 102.0, 5.0, 0),
-                    ],
-                )
+    @staticmethod
+    def server_bar(timestamp):
+        return {
+            "timestamp": str(timestamp),
+            "header": {"price_scale": 2, "quantity_scale": 3},
+            "price": {
+                "open": "10025",
+                "high": "10250",
+                "low": "9950",
+                "close": "10100",
+            },
+            "volume_flow": {
+                "total_qty": "9000",
+                "buy_qty": "2000",
+                "sell_qty": "7000",
+            },
+        }
 
-            bars = load_bars(db_path, start_ms=0)
+    def test_parse_server_bars_applies_bar_scales_without_dropping_old_data(self):
+        bars = parse_server_bars(
+            [self.server_bar(1_000), self.server_bar(2_000)]
+        )
 
-        self.assertEqual(len(bars), 2)
-        first = bars[0]
-        self.assertEqual((first["open"], first["close"]), (100.0, 99.0))
-        self.assertEqual((first["high"], first["low"]), (101.0, 99.0))
-        self.assertEqual((first["volume"], first["buy"], first["sell"]), (9, 2, 7))
-        self.assertEqual(bars[1]["time"], BAR_MS)
+        self.assertEqual([bar["time"] for bar in bars], [1_000, 2_000])
+        self.assertEqual(
+            (bars[0]["open"], bars[0]["close"], bars[0]["volume"]),
+            (100.25, 101.0, 9.0),
+        )
 
-    def test_database_open_loads_recent_bars_and_cursor(self):
-        with tempfile.TemporaryDirectory() as directory:
-            db_path = Path(directory) / "ticks.db"
-            bucket = now_ms() // BAR_MS * BAR_MS
-            with closing(sqlite3.connect(db_path)) as db, db:
-                db.execute(
-                    "CREATE TABLE ticks "
-                    "(a INTEGER PRIMARY KEY, T INTEGER, p REAL, q REAL, m INTEGER)"
-                )
-                db.executemany(
-                    "INSERT INTO ticks VALUES (?, ?, ?, ?, ?)",
-                    [
-                        (10, bucket + 10_000, 100.0, 2.0, 0),
-                        (11, bucket + 20_000, 101.0, 3.0, 1),
-                    ],
-                )
+    def test_load_bars_reads_the_shared_feed_snapshot(self):
+        session = Mock()
+        response = session.get.return_value
+        response.json.return_value = {
+            "success": True,
+            "data": {
+                "source": "binance",
+                "symbol": "BTCUSDT",
+                "timeframe": "5m",
+                "status": "conectado",
+                "bars": [self.server_bar(BAR_MS)],
+            },
+        }
 
-            collector = TickCollector("BTCUSDT", db_path)
-            try:
-                collector._open_db()
-                self.assertEqual(collector.next_id, 12)
-                self.assertEqual(collector.last_ts, bucket + 20_000)
-                self.assertEqual(len(collector.snapshot(0)), 1)
-                self.assertEqual(collector.snapshot(0)[0]["sell"], 3.0)
-            finally:
-                collector._close_db()
+        bars, status = load_bars(
+            session,
+            "http://127.0.0.1:8059/",
+            "binance",
+            "BTCUSDT",
+        )
+
+        session.get.assert_called_once_with(
+            "http://127.0.0.1:8059/bars", timeout=10
+        )
+        response.raise_for_status.assert_called_once_with()
+        self.assertEqual(bars[0]["time"], BAR_MS)
+        self.assertEqual(status, "conectado")
+
+    def test_describe_latest_bar_reports_stale_data_instead_of_hiding_it(self):
+        self.assertEqual(
+            describe_latest_bar([{"time": 0}], current_ms=25 * 60 * 60_000),
+            "última Bar hace 1d 1h",
+        )
 
     def test_indicators_use_recent_history_and_20_bar_relative_volume(self):
         bars = []
@@ -148,7 +154,7 @@ class CheapChartTests(unittest.TestCase):
 
         self.assertEqual(figure.data[0].type, "mesh3d")
         self.assertTrue(any(trace.type == "scatter3d" for trace in figure.data))
-        self.assertIn("aggTrades USDⓈ-M", figure.layout.title.text)
+        self.assertIn("Bars /server", figure.layout.title.text)
         figure.to_json()
 
     def test_ohlcv_chart_has_volume_and_cheap_background_heatmap(self):

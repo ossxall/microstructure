@@ -1,81 +1,134 @@
 #!/usr/bin/env python3
-"""Inicia juntos volume_profile.py y absorption_3d.py."""
+"""Inicia el feed compartido y los dashboards 3D registrados."""
 
 import argparse
+import json
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.error import URLError
+from urllib.request import urlopen
 
 
 DIRECTORY = Path(__file__).resolve().parent
+FEED_SCRIPT = DIRECTORY / "feed.py"
+MODELS = (
+    ("Precio barato 3D", DIRECTORY / "cheap" / "cheap.py", 8052),
+)
+
+
+def wait_for_feed(process, feed_url):
+    health_url = f"{feed_url}/health"
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            raise SystemExit(process.returncode)
+        try:
+            with urlopen(health_url, timeout=1) as response:
+                if response.status == 200:
+                    health = json.loads(response.read())
+                    status = health.get("data", {}).get("status", "")
+                    if status.startswith("error:"):
+                        raise RuntimeError(status)
+                    return
+        except (OSError, URLError):
+            time.sleep(0.25)
+    raise RuntimeError(f"El feed compartido no inició en {health_url}")
+
+
+def stop_processes(processes):
+    for _, process in processes:
+        if process.poll() is None:
+            process.terminate()
+    for _, process in processes:
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Levanta los dashboards de volume profile y absorción."
+        description="Levanta una única entrada de Bars y los dashboards 3D."
     )
-    parser.add_argument("--symbol", default="BTCUSDT", help="símbolo de Binance")
+    parser.add_argument("--source", default="binance", help="fuente de mercado")
+    parser.add_argument("--symbol", default="BTCUSDT", help="símbolo de mercado")
     parser.add_argument(
-        "--volume-port", type=int, default=8050, help="puerto de volume profile"
+        "--server-url",
+        default=os.getenv("MARKET_SERVER_URL", "http://127.0.0.1:3001"),
+        help="URL base de /server",
     )
-    parser.add_argument(
-        "--absorption-port", type=int, default=8051, help="puerto de absorción"
-    )
+    parser.add_argument("--feed-port", type=int, default=8059)
+    parser.add_argument("--cheap-port", type=int, default=8052)
     args = parser.parse_args()
 
-    if args.volume_port == args.absorption_port:
-        parser.error("los puertos de ambos dashboards deben ser distintos")
+    ports = [args.feed_port, args.cheap_port]
+    if any(not 1 <= port <= 65535 for port in ports):
+        parser.error("los puertos deben estar entre 1 y 65535")
+    if len(set(ports)) != len(ports):
+        parser.error("el feed y cada dashboard deben usar puertos distintos")
 
-    commands = [
-        (
-            "Volume profile",
-            DIRECTORY / "volume_profile.py",
-            args.volume_port,
-        ),
-        (
-            "Absorción 3D",
-            DIRECTORY / "absorption_3d.py",
-            args.absorption_port,
-        ),
-    ]
     processes = []
+    feed_url = f"http://127.0.0.1:{args.feed_port}"
 
     try:
-        for name, script, port in commands:
+        feed_command = [
+            sys.executable,
+            str(FEED_SCRIPT),
+            "--server-url",
+            args.server_url,
+            "--source",
+            args.source,
+            "--symbol",
+            args.symbol,
+            "--timeframe",
+            "5m",
+            "--port",
+            str(args.feed_port),
+        ]
+        print(
+            f"Feed único {args.source}/{args.symbol} 5m: {feed_url}/bars",
+            flush=True,
+        )
+        feed_process = subprocess.Popen(feed_command, cwd=DIRECTORY)
+        processes.append(("Feed Bars", feed_process))
+        wait_for_feed(feed_process, feed_url)
+
+        for name, script, default_port in MODELS:
+            port = args.cheap_port if script.name == "cheap.py" else default_port
             print(f"{name}: http://127.0.0.1:{port}", flush=True)
-            processes.append(
-                subprocess.Popen(
-                    [
-                        sys.executable,
-                        str(script),
-                        "--symbol",
-                        args.symbol,
-                        "--port",
-                        str(port),
-                    ],
-                    cwd=DIRECTORY,
-                )
+            command = [
+                sys.executable,
+                str(script),
+                "--source",
+                args.source,
+                "--symbol",
+                args.symbol,
+                "--feed-url",
+                feed_url,
+                "--port",
+                str(port),
+            ]
+            process = subprocess.Popen(
+                command,
+                cwd=DIRECTORY,
             )
+            processes.append((name, process))
 
         while True:
-            for process in processes:
+            for name, process in processes:
                 status = process.poll()
                 if status is not None:
+                    print(f"{name} terminó con código {status}", flush=True)
                     raise SystemExit(status)
             time.sleep(0.5)
     except KeyboardInterrupt:
         print("\nCerrando dashboards...", flush=True)
     finally:
-        for process in processes:
-            if process.poll() is None:
-                process.terminate()
-        for process in processes:
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
+        stop_processes(processes)
 
 
 if __name__ == "__main__":
