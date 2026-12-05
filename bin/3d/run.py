@@ -17,6 +17,7 @@ FEED_SCRIPT = DIRECTORY / "feed.py"
 MODELS = (
     ("Precio barato 3D", DIRECTORY / "cheap" / "cheap.py", "cheap_port"),
     ("Momentum HMM", DIRECTORY / "hmm" / "hmm.py", "hmm_port"),
+    ("Volume Profile 3D", DIRECTORY / "vp" / "volume_profile.py", "vp_port"),
 )
 
 
@@ -63,11 +64,12 @@ def main():
         help="URL base de /server",
     )
     parser.add_argument("--feed-port", type=int, default=8059)
+    parser.add_argument("--vp-port", type=int, default=8050)
     parser.add_argument("--cheap-port", type=int, default=8052)
     parser.add_argument("--hmm-port", type=int, default=8053)
     args = parser.parse_args()
 
-    ports = [args.feed_port, args.cheap_port, args.hmm_port]
+    ports = [args.feed_port, args.vp_port, args.cheap_port, args.hmm_port]
     if any(not 1 <= port <= 65535 for port in ports):
         parser.error("los puertos deben estar entre 1 y 65535")
     if len(set(ports)) != len(ports):

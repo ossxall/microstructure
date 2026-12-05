@@ -1,3 +1,4 @@
+import base64
 import math
 import unittest
 from types import SimpleNamespace
@@ -201,14 +202,10 @@ class HMMTests(unittest.TestCase):
             for index in range(10)
         ]
         points = calculate_hmm(bars)
-        figure = create_figure(points, SimpleNamespace(symbol="BTCUSDT"))
-        self.assertEqual(len(figure.data), 2)
-        self.assertEqual([trace.type for trace in figure.data], ["bar", "scatter"])
-        self.assertEqual(
-            [trace.name for trace in figure.data],
-            ["H · histograma", "S · señal"],
-        )
-        figure.to_json()
+        image = create_figure(points, SimpleNamespace(symbol="BTCUSDT"))
+        self.assertTrue(image.startswith("data:image/png;base64,"))
+        png = base64.b64decode(image.split(",", 1)[1])
+        self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
 
 
 MAX_GAP_FOR_TEST = 5

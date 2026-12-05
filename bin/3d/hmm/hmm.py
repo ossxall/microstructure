@@ -2,13 +2,20 @@
 """HMM (histograma de momentum) para Bars v4 del feed compartido."""
 
 import argparse
+import base64
+import io
 import math
 import os
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-import plotly.graph_objects as go
+import matplotlib
+
+matplotlib.use("Agg")
+
+import matplotlib.dates as mdates
+import matplotlib.pyplot as plt
 import requests
 from dash import Dash, Input, Output, dcc, html
 
@@ -435,47 +442,73 @@ def _utc(timestamp):
 
 def create_figure(points, args):
     """Renderiza únicamente el histograma H y su línea de señal S."""
-    figure = go.Figure()
-    figure.update_layout(
-        template="plotly_dark",
-        uirevision="hmm-bars-v4",
-        height=760,
-        margin=dict(l=65, r=30, t=65, b=45),
-        hovermode="x unified",
-        title=f"{args.symbol} · HMM · {TIMEFRAME}",
-        legend=dict(orientation="h", x=0.01, y=1.02),
-    )
-    figure.update_yaxes(title_text="H / S", range=[-Z_CAP, Z_CAP], zeroline=True)
-    figure.update_xaxes(title_text="Hora UTC")
-    if not points:
-        return figure
+    figure, axis = plt.subplots(figsize=(14, 7), dpi=120)
+    figure.patch.set_facecolor("#111111")
+    axis.set_facecolor("#111111")
+    axis.set_title(f"{args.symbol} · HMM · {TIMEFRAME}", color="#f3f4f6", pad=14)
+    axis.set_ylabel("H / S", color="#d1d5db")
+    axis.set_xlabel("Hora UTC", color="#d1d5db")
+    axis.set_ylim(-Z_CAP, Z_CAP)
+    axis.tick_params(colors="#d1d5db")
+    axis.grid(True, color="#374151", linewidth=0.6, alpha=0.7)
+    for spine in axis.spines.values():
+        spine.set_color("#4b5563")
+    axis.axhline(0, color="#9ca3af", linewidth=0.8, alpha=0.8)
 
-    point_times = [_utc(point["time"]) for point in points]
-    hist = [point["hist"] for point in points]
-    figure.add_trace(
-        go.Bar(
-            x=point_times,
-            y=hist,
-            name="H · histograma",
-            marker_color=[
-                POSITIVE if value is not None and value >= 0 else NEGATIVE
-                for value in hist
-            ],
-            hovertemplate="%{x|%Y-%m-%d %H:%M} UTC<br>H %{y:.4f}<extra></extra>",
+    if points:
+        point_times = [_utc(point["time"]) for point in points]
+        histogram = [point["hist"] for point in points]
+        bars = [
+            (timestamp, value)
+            for timestamp, value in zip(point_times, histogram)
+            if value is not None
+        ]
+        if bars:
+            axis.bar(
+                [item[0] for item in bars],
+                [item[1] for item in bars],
+                width=4.2 / (24 * 60),
+                color=[
+                    POSITIVE if value >= 0 else NEGATIVE
+                    for _, value in bars
+                ],
+                label="H · histograma",
+                align="center",
+            )
+        signal = [
+            point["signal"] if point["signal"] is not None else float("nan")
+            for point in points
+        ]
+        axis.plot(
+            point_times,
+            signal,
+            color="#fbbf24",
+            linewidth=1.8,
+            label="S · señal",
         )
-    )
-    figure.add_trace(
-        go.Scatter(
-            x=point_times,
-            y=[point["signal"] for point in points],
-            mode="lines",
-            name="S · señal",
-            line=dict(color="#fbbf24", width=2),
-            connectgaps=False,
-            hovertemplate="%{x|%Y-%m-%d %H:%M} UTC<br>S %{y:.4f}<extra></extra>",
+        axis.xaxis.set_major_formatter(
+            mdates.DateFormatter("%m-%d %H:%M", tz=timezone.utc)
         )
+        axis.legend(
+            loc="upper left",
+            ncol=2,
+            facecolor="#1f2937",
+            edgecolor="#4b5563",
+            labelcolor="#f3f4f6",
+        )
+        figure.autofmt_xdate()
+
+    figure.tight_layout()
+    image = io.BytesIO()
+    figure.savefig(
+        image,
+        format="png",
+        facecolor=figure.get_facecolor(),
+        bbox_inches="tight",
     )
-    return figure
+    plt.close(figure)
+    encoded = base64.b64encode(image.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
 
 
 def main():
@@ -507,16 +540,22 @@ def main():
     app.title = f"{args.symbol} · HMM"
     app.layout = html.Div(
         [
-            dcc.Graph(
+            html.Img(
                 id="hmm-chart",
-                config={"displaylogo": False, "responsive": True},
+                style={
+                    "width": "100%",
+                    "maxWidth": "1600px",
+                    "height": "auto",
+                    "display": "block",
+                    "margin": "0 auto",
+                },
             ),
             dcc.Interval(id="clock", interval=args.refresh * 1000),
         ],
         style={"backgroundColor": "#111", "minHeight": "100vh"},
     )
 
-    @app.callback(Output("hmm-chart", "figure"), Input("clock", "n_intervals"))
+    @app.callback(Output("hmm-chart", "src"), Input("clock", "n_intervals"))
     def update(_):
         try:
             bars, _feed_status = load_bars(
