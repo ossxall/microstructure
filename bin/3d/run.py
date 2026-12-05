@@ -15,7 +15,8 @@ from urllib.request import urlopen
 DIRECTORY = Path(__file__).resolve().parent
 FEED_SCRIPT = DIRECTORY / "feed.py"
 MODELS = (
-    ("Precio barato 3D", DIRECTORY / "cheap" / "cheap.py", 8052),
+    ("Precio barato 3D", DIRECTORY / "cheap" / "cheap.py", "cheap_port"),
+    ("Momentum HMM", DIRECTORY / "hmm" / "hmm.py", "hmm_port"),
 )
 
 
@@ -63,9 +64,10 @@ def main():
     )
     parser.add_argument("--feed-port", type=int, default=8059)
     parser.add_argument("--cheap-port", type=int, default=8052)
+    parser.add_argument("--hmm-port", type=int, default=8053)
     args = parser.parse_args()
 
-    ports = [args.feed_port, args.cheap_port]
+    ports = [args.feed_port, args.cheap_port, args.hmm_port]
     if any(not 1 <= port <= 65535 for port in ports):
         parser.error("los puertos deben estar entre 1 y 65535")
     if len(set(ports)) != len(ports):
@@ -97,8 +99,8 @@ def main():
         processes.append(("Feed Bars", feed_process))
         wait_for_feed(feed_process, feed_url)
 
-        for name, script, default_port in MODELS:
-            port = args.cheap_port if script.name == "cheap.py" else default_port
+        for name, script, port_argument in MODELS:
+            port = getattr(args, port_argument)
             print(f"{name}: http://127.0.0.1:{port}", flush=True)
             command = [
                 sys.executable,
