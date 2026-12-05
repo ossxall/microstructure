@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""HMM (histograma de momentum) para Bars v4 del feed compartido."""
+"""Momentum Clock (MC) para Bars v4 del feed compartido."""
 
 import argparse
 import base64
@@ -219,7 +219,7 @@ def normalize(value, mean_square):
 
 
 @dataclass
-class HMMState:
+class MCState:
     prev_ts: int | None = None
     prev_close: float | None = None
     n_price: int = 0
@@ -428,9 +428,9 @@ def advance(state, bar):
     return empty_points + [point]
 
 
-def calculate_hmm(bars):
+def calculate_mc(bars):
     """Reproduce la ventana completa del feed, incluidas revisiones y huecos."""
-    state = HMMState()
+    state = MCState()
     points = []
     for bar in bars:
         points.extend(advance(state, bar))
@@ -465,7 +465,7 @@ def create_figure(points, args):
     axis.text(
         0,
         1.34,
-        f"{args.symbol} · HMM · {TIMEFRAME}",
+        f"{args.symbol} · MC · {TIMEFRAME}",
         ha="center",
         va="center",
         color="#f3f4f6",
@@ -612,7 +612,7 @@ def create_figure(points, args):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Dashboard HMM desde Bars v4 del feed comunitario compartido"
+        description="Dashboard MC desde Bars v4 del feed comunitario compartido"
     )
     parser.add_argument("--symbol", default="BTCUSDT")
     parser.add_argument("--source", default="binance")
@@ -636,11 +636,11 @@ def main():
 
     session = requests.Session()
     app = Dash(__name__)
-    app.title = f"{args.symbol} · HMM"
+    app.title = f"{args.symbol} · MC"
     app.layout = html.Div(
         [
             html.Img(
-                id="hmm-chart",
+                id="mc-chart",
                 style={
                     "width": "100%",
                     "maxWidth": "720px",
@@ -654,7 +654,7 @@ def main():
         style={"backgroundColor": "#111", "minHeight": "100vh"},
     )
 
-    @app.callback(Output("hmm-chart", "src"), Input("clock", "n_intervals"))
+    @app.callback(Output("mc-chart", "src"), Input("clock", "n_intervals"))
     def update(_):
         try:
             bars, _feed_status = load_bars(
@@ -665,9 +665,9 @@ def main():
             )
             # Replay del snapshot: las revisiones del feed sustituyen la Bar
             # completa y nunca mutan estado de cálculo confirmado en memoria.
-            points = calculate_hmm(bars)
+            points = calculate_mc(bars)
         except (requests.RequestException, RuntimeError, ValueError) as exc:
-            print(f"Feed HMM: {str(exc)[:120]}", flush=True)
+            print(f"Feed MC: {str(exc)[:120]}", flush=True)
             points = []
         return create_figure(points, args)
 

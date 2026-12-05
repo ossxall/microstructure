@@ -4,15 +4,15 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from hmm.hmm import (
+from mc.mc import (
     _gauge_endpoint,
     ALPHA_SCALE_MIN,
     BAR_MS,
     N_SCALE,
-    HMMState,
+    MCState,
     advance,
     alpha_scale,
-    calculate_hmm,
+    calculate_mc,
     create_figure,
     load_bars,
     parse_server_bars,
@@ -58,7 +58,7 @@ def normalized_bar(timestamp, close, delta=1.0, side_valid=True):
     }
 
 
-class HMMTests(unittest.TestCase):
+class MCTests(unittest.TestCase):
     def test_scale_is_cumulative_for_full_warmup_then_ema(self):
         self.assertAlmostEqual(alpha_scale(1), 1.0)
         self.assertAlmostEqual(alpha_scale(N_SCALE), 1.0 / N_SCALE)
@@ -113,7 +113,7 @@ class HMMTests(unittest.TestCase):
         self.assertEqual(status, "conectado")
 
     def test_short_gap_does_not_pair_multibar_return_with_current_flow(self):
-        state = HMMState()
+        state = MCState()
         advance(state, normalized_bar(0, 100.0))
         advance(state, normalized_bar(BAR_MS, 101.0))
         before_price_count = state.n_price
@@ -142,7 +142,7 @@ class HMMTests(unittest.TestCase):
         )
 
     def test_long_gap_resets_momentum_and_emits_single_break_marker(self):
-        state = HMMState(hist=0.8, signal=0.4)
+        state = MCState(hist=0.8, signal=0.4)
         advance(state, normalized_bar(0, 100.0, side_valid=False))
         points = advance(
             state,
@@ -160,7 +160,7 @@ class HMMTests(unittest.TestCase):
             for index in range(N_SCALE + 2)
         ]
         bars[-1]["side_valid"] = False
-        point = calculate_hmm(bars)[-1]
+        point = calculate_mc(bars)[-1]
         self.assertTrue(point["ready"])
         self.assertFalse(point["flow_ready"])
         self.assertIsNone(point["zf"])
@@ -170,7 +170,7 @@ class HMMTests(unittest.TestCase):
             normalized_bar(index * BAR_MS, 100.0 * (1.01**index), delta=1e9)
             for index in range(300)
         ]
-        points = calculate_hmm(bars)
+        points = calculate_mc(bars)
         for point in points:
             if point["hist"] is not None:
                 self.assertLessEqual(abs(point["hist"]), 3.0)
@@ -194,8 +194,8 @@ class HMMTests(unittest.TestCase):
             )
             for index in range(150)
         ]
-        self.assertGreater(calculate_hmm(buy_bars)[-1]["hist"], 0)
-        self.assertLess(calculate_hmm(sell_bars)[-1]["hist"], 0)
+        self.assertGreater(calculate_mc(buy_bars)[-1]["hist"], 0)
+        self.assertLess(calculate_mc(sell_bars)[-1]["hist"], 0)
 
     def test_gauge_maps_zero_horizontally_and_signs_to_opposite_sides(self):
         zero_x, zero_y = _gauge_endpoint(0)
@@ -218,7 +218,7 @@ class HMMTests(unittest.TestCase):
             normalized_bar(index * BAR_MS, 100.0 + index, delta=1.0)
             for index in range(10)
         ]
-        points = calculate_hmm(bars)
+        points = calculate_mc(bars)
         image = create_figure(points, SimpleNamespace(symbol="BTCUSDT"))
         self.assertTrue(image.startswith("data:image/png;base64,"))
         png = base64.b64decode(image.split(",", 1)[1])
