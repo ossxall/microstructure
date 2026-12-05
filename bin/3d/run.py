@@ -18,11 +18,6 @@ MODELS = (
     ("Precio barato 3D", DIRECTORY / "cheap" / "cheap.py", "cheap_port"),
     ("Momentum Clock (MC)", DIRECTORY / "mc" / "mc.py", "mc_port"),
     ("Volume Profile 3D", DIRECTORY / "vp" / "volume_profile.py", "vp_port"),
-    (
-        "Footprint por niveles 3D",
-        DIRECTORY / "footprint" / "footprint_3d.py",
-        "footprint_port",
-    ),
 )
 
 
