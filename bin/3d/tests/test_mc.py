@@ -64,6 +64,45 @@ class MCTests(unittest.TestCase):
         self.assertAlmostEqual(alpha_scale(N_SCALE), 1.0 / N_SCALE)
         self.assertAlmostEqual(alpha_scale(N_SCALE + 1), ALPHA_SCALE_MIN)
 
+    def test_small_nonzero_price_and_flow_scales_are_normalized(self):
+        small_return = 1e-7
+        bars = [
+            normalized_bar(0, 100.0, delta=1e-7),
+            normalized_bar(
+                BAR_MS,
+                100.0 * math.exp(small_return),
+                delta=1e-7,
+            ),
+            normalized_bar(
+                2 * BAR_MS,
+                100.0 * math.exp(2 * small_return),
+                delta=1e-7,
+            ),
+        ]
+
+        point = calculate_mc(bars)[-1]
+
+        self.assertAlmostEqual(point["zr"], 1.0, places=6)
+        self.assertAlmostEqual(point["zf"], 1.0, places=6)
+
+    def test_beta_readiness_matches_prior_observation_count(self):
+        bars = [
+            normalized_bar(
+                index * BAR_MS,
+                100.0 * math.exp(index * 0.001),
+                delta=1.0,
+            )
+            for index in range(32)
+        ]
+
+        points = calculate_mc(bars)
+
+        # La primera Bar no tiene retorno: la pareja 30 usa 29 parejas
+        # previas; la pareja 31 ya puede usar las 30 requeridas.
+        self.assertFalse(points[30]["beta_ready"])
+        self.assertTrue(points[31]["beta_ready"])
+        self.assertGreater(points[31]["beta"], 0.0)
+
     def test_parser_uses_bar_scales_and_side_coverage_bit(self):
         bars = parse_server_bars(
             [

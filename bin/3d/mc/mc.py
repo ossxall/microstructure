@@ -213,7 +213,9 @@ def alpha_scale(observations):
 
 
 def normalize(value, mean_square):
-    if mean_square <= EPSILON:
+    # mean_square tiene las unidades de value al cuadrado. Un umbral absoluto
+    # aquí anularía señales válidas solo por ser pequeñas en esas unidades.
+    if mean_square <= 0.0:
         return 0.0
     return max(-Z_CAP, min(Z_CAP, value / math.sqrt(mean_square)))
 
@@ -337,6 +339,8 @@ def advance(state, bar):
     zf = normalize(bar["delta"], state.ms_d) if side_valid else None
 
     beta = calculate_beta(state)
+    # beta usa solo parejas anteriores; readiness debe describir esa estimación,
+    # no el contador después de incorporar la Bar actual.
     beta_ready = state.n_pair >= BETA_MIN_OBS
     residual = zr - beta * zf if price_valid and side_valid else None
 
