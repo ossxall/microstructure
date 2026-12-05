@@ -1,32 +1,127 @@
-import sqlite3
-import tempfile
+import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock
+
+ABSORPTION_DIRECTORY = Path(__file__).resolve().parents[1] / "absorption"
+sys.path.insert(0, str(ABSORPTION_DIRECTORY))
 
 from absorption_3d import (
     BAR_MS,
-    TickCollector,
     absorption_points,
     absorption_surface,
     create_figure,
-    load_candles,
+    load_bars,
+    parse_absorption_bars,
 )
+from vp.volume_profile import parse_server_bars
+
+
+def server_bar(timestamp, side_valid=True):
+    return {
+        "schema_version": 4,
+        "timestamp": str(timestamp),
+        "source": "binance",
+        "symbol": "BTCUSDT",
+        "timeframe": "5m",
+        "revision": "1",
+        "bar_key": f"binance/BTCUSDT/5m/{timestamp}",
+        "header": {
+            "schema_version": 4,
+            "timestamp": str(timestamp),
+            "price_scale": 8,
+            "quantity_scale": 8,
+            "time_unit": 1,
+        },
+        "identity": {"coverage_flags": 0 if side_valid else 1 << 4},
+        "price": {
+            "open": "10000000000",
+            "high": "10200000000",
+            "low": "9900000000",
+            "close": "10100000000",
+        },
+        "footprint": {
+            "levels": [
+                {
+                    "price": "10000000000",
+                    "buy_qty": "200000000",
+                    "sell_qty": "100000000",
+                    "total_qty": "300000000",
+                },
+                {
+                    "price": "10100000000",
+                    "buy_qty": "400000000",
+                    "sell_qty": "0",
+                    "total_qty": "400000000",
+                },
+            ]
+        },
+    }
 
 
 class AbsorptionTests(unittest.TestCase):
-    @patch("absorption_3d.sqlite3.connect")
-    def test_database_setup_failure_does_not_keep_a_partial_connection(self, connect):
-        db = connect.return_value
-        db.execute.side_effect = sqlite3.OperationalError("database is locked")
-        collector = TickCollector("BTCUSDT", "unused.db")
+    @staticmethod
+    def parse_raw_bars(bars, start_ms=None):
+        parsed = parse_server_bars(bars, "binance", "BTCUSDT")
+        return parse_absorption_bars(parsed, start_ms)
 
-        with self.assertRaises(sqlite3.OperationalError):
-            collector._open_db()
+    def test_parser_uses_ohlc_and_footprint_from_shared_bars(self):
+        candles = self.parse_raw_bars([server_bar(BAR_MS)])
 
-        self.assertIsNone(collector.db)
-        db.close.assert_called_once()
+        self.assertEqual(len(candles), 1)
+        self.assertEqual(candles[0]["time"], BAR_MS)
+        self.assertEqual(
+            (
+                candles[0]["open"],
+                candles[0]["high"],
+                candles[0]["low"],
+                candles[0]["close"],
+            ),
+            (100.0, 102.0, 99.0, 101.0),
+        )
+        self.assertEqual((candles[0]["buy"], candles[0]["sell"]), (6.0, 1.0))
+        self.assertEqual(len(candles[0]["levels"]), 2)
+
+    def test_parser_ignores_footprint_with_unknown_aggressor_side(self):
+        candles = self.parse_raw_bars([server_bar(BAR_MS, side_valid=False)])
+
+        self.assertEqual((candles[0]["buy"], candles[0]["sell"]), (0, 0))
+        self.assertEqual(candles[0]["levels"], [])
+
+    def test_parser_filters_bars_before_visible_window(self):
+        candles = self.parse_raw_bars(
+            [server_bar(0), server_bar(BAR_MS)], start_ms=BAR_MS
+        )
+
+        self.assertEqual([candle["time"] for candle in candles], [BAR_MS])
+
+    def test_loader_reads_the_shared_feed_snapshot(self):
+        session = Mock()
+        response = session.get.return_value
+        response.json.return_value = {
+            "success": True,
+            "data": {
+                "source": "binance",
+                "symbol": "BTCUSDT",
+                "timeframe": "5m",
+                "status": "conectado",
+                "bars": [server_bar(BAR_MS)],
+            },
+        }
+
+        candles, status = load_bars(
+            session,
+            "http://127.0.0.1:8059/",
+            "binance",
+            "BTCUSDT",
+        )
+
+        session.get.assert_called_once_with(
+            "http://127.0.0.1:8059/bars", timeout=10
+        )
+        self.assertEqual(len(candles), 1)
+        self.assertEqual(status, "conectado")
 
     def test_buy_pressure_rejected_near_high_is_sell_absorption(self):
         candle = {
@@ -103,31 +198,6 @@ class AbsorptionTests(unittest.TestCase):
         events = absorption_points([candle], price_step=0.1, max_points=1)
 
         self.assertEqual(len(events), 1)
-
-    def test_load_candles_uses_utc_five_minute_boundaries(self):
-        with tempfile.TemporaryDirectory() as directory:
-            db_path = Path(directory) / "ticks.db"
-            with sqlite3.connect(db_path) as db:
-                db.execute(
-                    "CREATE TABLE ticks "
-                    "(a INTEGER PRIMARY KEY, T INTEGER, p REAL, q REAL, m INTEGER)"
-                )
-                db.executemany(
-                    "INSERT INTO ticks VALUES (?, ?, ?, ?, ?)",
-                    [
-                        (1, 10_000, 100.0, 2.0, 0),
-                        (2, 20_000, 101.0, 3.0, 1),
-                        (3, BAR_MS, 102.0, 4.0, 0),
-                    ],
-                )
-
-            candles = load_candles(db_path, start_ms=0)
-
-        self.assertEqual(len(candles), 2)
-        self.assertEqual(candles[0]["time"], 0)
-        self.assertEqual((candles[0]["open"], candles[0]["close"]), (100.0, 101.0))
-        self.assertEqual((candles[0]["buy"], candles[0]["sell"]), (2.0, 3.0))
-        self.assertEqual(candles[1]["time"], BAR_MS)
 
     def test_surface_forms_positive_and_negative_relief_by_absorption_side(self):
         candles = [

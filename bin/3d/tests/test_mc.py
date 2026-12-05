@@ -1,11 +1,9 @@
-import base64
 import math
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 from mc.mc import (
-    _gauge_endpoint,
     ALPHA_SCALE_MIN,
     BAR_MS,
     N_SCALE,
@@ -236,32 +234,34 @@ class MCTests(unittest.TestCase):
         self.assertGreater(calculate_mc(buy_bars)[-1]["hist"], 0)
         self.assertLess(calculate_mc(sell_bars)[-1]["hist"], 0)
 
-    def test_gauge_maps_zero_horizontally_and_signs_to_opposite_sides(self):
-        zero_x, zero_y = _gauge_endpoint(0)
-        positive_x, positive_y = _gauge_endpoint(1)
-        negative_x, negative_y = _gauge_endpoint(-1)
-        maximum_x, maximum_y = _gauge_endpoint(3)
-        minimum_x, minimum_y = _gauge_endpoint(-3)
-
-        self.assertAlmostEqual(zero_x, 0.82)
-        self.assertAlmostEqual(zero_y, 0.0)
-        self.assertGreater(positive_y, 0)
-        self.assertLess(negative_y, 0)
-        self.assertAlmostEqual(maximum_x, 0.0)
-        self.assertAlmostEqual(maximum_y, 0.82)
-        self.assertAlmostEqual(minimum_x, 0.0)
-        self.assertAlmostEqual(minimum_y, -0.82)
-
-    def test_gauge_figure_serializes(self):
+    def test_temperature_surface_serializes(self):
         bars = [
             normalized_bar(index * BAR_MS, 100.0 + index, delta=1.0)
             for index in range(10)
         ]
         points = calculate_mc(bars)
-        image = create_figure(points, SimpleNamespace(symbol="BTCUSDT"))
-        self.assertTrue(image.startswith("data:image/png;base64,"))
-        png = base64.b64decode(image.split(",", 1)[1])
-        self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+        market_bars = [
+            {
+                **bar,
+                "open": bar["close"] - 0.5,
+                "high": bar["close"] + 1,
+                "low": bar["close"] - 1,
+            }
+            for bar in bars
+        ]
+
+        figure = create_figure(
+            points,
+            market_bars,
+            SimpleNamespace(symbol="BTCUSDT"),
+            "prueba",
+        )
+
+        self.assertEqual(figure.data[0].type, "surface")
+        self.assertEqual(figure.data[0].colorbar.title.text, "Temperatura<br>MC (H)")
+        self.assertTrue(any(trace.type == "scatter3d" for trace in figure.data))
+        self.assertIn("superficie de temperatura MC", figure.layout.title.text)
+        figure.to_json()
 
 
 MAX_GAP_FOR_TEST = 5

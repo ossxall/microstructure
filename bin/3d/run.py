@@ -18,6 +18,11 @@ MODELS = (
     ("Precio barato 3D", DIRECTORY / "cheap" / "cheap.py", "cheap_port"),
     ("Momentum Clock (MC)", DIRECTORY / "mc" / "mc.py", "mc_port"),
     ("Volume Profile 3D", DIRECTORY / "vp" / "volume_profile.py", "vp_port"),
+    (
+        "Absorción 3D",
+        DIRECTORY / "absorption" / "absorption_3d.py",
+        "absorption_port",
+    ),
 )
 
 
@@ -68,6 +73,7 @@ def main():
     parser.add_argument("--cheap-port", type=int, default=8052)
     parser.add_argument("--mc-port", type=int, default=8053)
     parser.add_argument("--footprint-port", type=int, default=8054)
+    parser.add_argument("--absorption-port", type=int, default=8051)
     args = parser.parse_args()
 
     ports = [
@@ -76,6 +82,7 @@ def main():
         args.cheap_port,
         args.mc_port,
         args.footprint_port,
+        args.absorption_port,
     ]
     if any(not 1 <= port <= 65535 for port in ports):
         parser.error("los puertos deben estar entre 1 y 65535")
@@ -109,6 +116,9 @@ def main():
         wait_for_feed(feed_process, feed_url)
 
         for name, script, port_argument in MODELS:
+            if not script.is_file():
+                print(f"{name} omitido: no existe {script}", flush=True)
+                continue
             port = getattr(args, port_argument)
             print(f"{name}: http://127.0.0.1:{port}", flush=True)
             command = [

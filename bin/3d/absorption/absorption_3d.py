@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Visualizador 3D de absorción estimada a partir de aggTrades de Binance.
+"""Visualizador 3D de absorción estimada a partir del feed compartido de Bars.
 
 Temporalidad fija: 5 minutos. X = nivel de precio, Y = vela UTC, Z = relieve
 firmado de absorción. Rojo: compras agresivas absorbidas por oferta; verde:
@@ -7,19 +7,18 @@ ventas agresivas absorbidas por demanda.
 
 Es una heurística basada en operaciones ejecutadas, no en el libro de órdenes:
 los ticks por sí solos no permiten confirmar la liquidez pasiva que absorbió.
-Comparte ticks_<SYMBOL>.db con volume_profile.py.
 
-Instalar (si hace falta): pip install requests numpy dash plotly
-Ejecutar: bin/3d/.venv/bin/python bin/3d/absorption_3d.py --symbol BTCUSDT
+Instalar: pip install -r bin/3d/requirements.txt
+Ejecutar: python bin/3d/absorption/absorption_3d.py --symbol BTCUSDT
 Abrir: http://127.0.0.1:8051
 """
 
 import argparse
 import heapq
 import math
+import os
 import re
-import sqlite3
-import threading
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,21 +27,16 @@ import plotly.graph_objects as go
 import requests
 from dash import Dash, Input, Output, dcc, html
 
-from collector_utils import (
-    DB_PRUNE_ACTIVE_INTERVAL,
-    DB_PRUNE_IDLE_INTERVAL,
-    DB_RETENTION_MS,
-    prune_old_ticks,
-    wait_for_retry,
-)
+THREED_DIRECTORY = Path(__file__).resolve().parents[1]
+if str(THREED_DIRECTORY) not in sys.path:
+    sys.path.insert(0, str(THREED_DIRECTORY))
 
-URL = "https://fapi.binance.com/fapi/v1/aggTrades"
+from vp.volume_profile import load_bars as load_feed_bars  # noqa: E402
+
+DEFAULT_FEED_URL = "http://127.0.0.1:8059"
+TIMEFRAME = "5m"
 BAR_MS = 5 * 60_000
 HOUR_MS = 60 * 60_000
-HISTORY_MS = 48 * HOUR_MS
-MAX_RESUME_MS = 47 * HOUR_MS
-STALE_MS = 5 * 60_000
-REQUEST_PAUSE = 0.6
 BUY_ABSORPTION = "#ef5350"
 SELL_ABSORPTION = "#26a69a"
 PRICE_COLOR = "#e0e0e0"
@@ -52,189 +46,35 @@ def now_ms():
     return int(time.time() * 1000)
 
 
-class TickCollector:
-    """Mantiene aggTrades recientes en la misma SQLite que volume_profile.py."""
-
-    def __init__(self, symbol, db_path):
-        self.symbol = symbol
-        self.db_path = db_path
-        self.db = None
-        self.next_id = None
-        self.last_ts = None
-        self.loading = True
-        self.error = None
-        self.session = requests.Session()
-        self.next_db_prune = 0.0
-
-    def _get(self, **params):
-        params.update(symbol=self.symbol, limit=1000)
-        while True:
-            response = self.session.get(URL, params=params, timeout=15)
-            if response.status_code in (418, 429):
-                wait_for_retry(response.headers.get("Retry-After"))
-                continue
-            if not response.ok:
-                raise RuntimeError(f"HTTP {response.status_code}: {response.text[:200]}")
-            time.sleep(REQUEST_PAUSE)
-            return response.json()
-
-    def _open_db(self):
-        db = sqlite3.connect(self.db_path, timeout=30)
-        try:
-            db.execute("PRAGMA journal_mode=WAL")
-            db.execute("PRAGMA busy_timeout=30000")
-            db.execute(
-                """CREATE TABLE IF NOT EXISTS ticks (
-                    a INTEGER PRIMARY KEY,
-                    T INTEGER NOT NULL,
-                    p REAL NOT NULL,
-                    q REAL NOT NULL,
-                    m INTEGER NOT NULL
-                )"""
-            )
-            db.execute("CREATE INDEX IF NOT EXISTS idx_ticks_T ON ticks (T)")
-            latest = db.execute(
-                "SELECT a, T FROM ticks ORDER BY a DESC LIMIT 1"
-            ).fetchone()
-        except Exception:
-            try:
-                db.close()
-            except sqlite3.Error:
-                pass
-            raise
-        self.db = db
-        if latest:
-            self.next_id, self.last_ts = latest[0] + 1, latest[1]
-
-    def _close_db(self):
-        db, self.db = self.db, None
-        if db is not None:
-            try:
-                db.close()
-            except sqlite3.Error:
-                pass
-
-    def _prune_db_if_due(self):
-        now = time.monotonic()
-        if now < self.next_db_prune:
-            return
-        deleted = prune_old_ticks(self.db, now_ms() - DB_RETENTION_MS)
-        interval = DB_PRUNE_ACTIVE_INTERVAL if deleted else DB_PRUNE_IDLE_INTERVAL
-        self.next_db_prune = time.monotonic() + interval
-
-    def _add(self, trades):
-        with self.db:
-            self.db.executemany(
-                "INSERT OR IGNORE INTO ticks VALUES (?, ?, ?, ?, ?)",
-                [
-                    (t["a"], t["T"], float(t["p"]), float(t["q"]), int(t["m"]))
-                    for t in trades
-                ],
-            )
-        self.next_id = trades[-1]["a"] + 1
-        self.last_ts = trades[-1]["T"]
-
-    def _find_start(self):
-        cursor = now_ms() - HISTORY_MS
-        while cursor < now_ms():
-            trades = self._get(startTime=cursor, endTime=cursor + HOUR_MS - 1)
-            if trades:
-                self._add(trades)
-                return
-            cursor += HOUR_MS
-
-    def run(self):
-        while True:
-            try:
-                if self.db is None:
-                    self._open_db()
-                self._prune_db_if_due()
-                if self.next_id is None or self.last_ts < now_ms() - MAX_RESUME_MS:
-                    self.loading = True
-                    self.next_id = None
-                    self._find_start()
-                    if self.next_id is None:
-                        time.sleep(5)
-                        continue
-                trades = self._get(fromId=self.next_id)
-                if trades:
-                    self._add(trades)
-                if len(trades) < 1000:
-                    self.loading = False
-                    time.sleep(2)
-                self.error = None
-            except sqlite3.Error as exc:
-                self._close_db()
-                self.error = str(exc)
-                print("Error SQLite:", exc)
-                time.sleep(10)
-            except Exception as exc:
-                self.error = str(exc)
-                print("Error descargando ticks:", exc)
-                time.sleep(10)
-
-    def status(self):
-        if self.error:
-            return f"error: {self.error[:100]}"
-        if self.loading or self.last_ts is None:
-            return "cargando ticks"
-        if now_ms() - self.last_ts > STALE_MS:
-            return "ticks atrasados"
-        return "en vivo"
-
-
-def load_candles(db_path, start_ms):
-    """Agrupa ticks en velas UTC de 5m y conserva el perfil agresor por precio."""
-    candles = {}
-    with sqlite3.connect(db_path, timeout=10) as db:
-        db.execute("PRAGMA busy_timeout=10000")
-        rows = db.execute(
-            """
-            SELECT (T / ?) * ? AS bucket, p, SUM(q),
-                   SUM(CASE WHEN m = 0 THEN q ELSE 0 END),
-                   SUM(CASE WHEN m = 1 THEN q ELSE 0 END),
-                   MIN(a), MAX(a)
-            FROM ticks
-            WHERE T >= ?
-            GROUP BY bucket, p
-            ORDER BY bucket, MIN(a)
-            """,
-            (BAR_MS, BAR_MS, start_ms),
+def parse_absorption_bars(bars, start_ms=None):
+    """Convierte Bars del feed a velas con footprint usado por la heurística."""
+    candles = []
+    for bar in bars:
+        if start_ms is not None and bar["time"] < start_ms:
+            continue
+        # No se debe inferir absorción de volúmenes cuya dirección no es fiable.
+        levels = bar["levels"] if bar["side_valid"] else []
+        buy = sum(level["buy"] for level in levels)
+        sell = sum(level["sell"] for level in levels)
+        candles.append(
+            {
+                "time": bar["time"],
+                "open": bar["open"],
+                "high": bar["high"],
+                "low": bar["low"],
+                "close": bar["close"],
+                "buy": buy,
+                "sell": sell,
+                "levels": levels,
+            }
         )
-        for bucket, price, volume, buy_volume, sell_volume, first_id, last_id in rows:
-            bar = candles.setdefault(
-                bucket,
-                {
-                    "time": bucket,
-                    "open_id": None,
-                    "close_id": None,
-                    "open": None,
-                    "close": None,
-                    "high": float("-inf"),
-                    "low": float("inf"),
-                    "buy": 0.0,
-                    "sell": 0.0,
-                    "levels": [],
-                },
-            )
-            price = float(price)
-            bar["levels"].append(
-                {
-                    "price": price,
-                    "buy": float(buy_volume or 0),
-                    "sell": float(sell_volume or 0),
-                    "volume": float(volume or 0),
-                }
-            )
-            bar["high"] = max(bar["high"], price)
-            bar["low"] = min(bar["low"], price)
-            bar["buy"] += float(buy_volume or 0)
-            bar["sell"] += float(sell_volume or 0)
-            if bar["open_id"] is None or first_id < bar["open_id"]:
-                bar["open_id"], bar["open"] = first_id, price
-            if bar["close_id"] is None or last_id > bar["close_id"]:
-                bar["close_id"], bar["close"] = last_id, price
-    return [candles[key] for key in sorted(candles)]
+    return candles
+
+
+def load_bars(session, feed_url, source, symbol, start_ms=None):
+    """Lee el snapshot compartido y filtra al intervalo visible."""
+    bars, status = load_feed_bars(session, feed_url, source, symbol)
+    return parse_absorption_bars(bars, start_ms), status
 
 
 def absorption_points(candles, price_step, min_strength=0.08, max_points=None):
@@ -464,9 +304,15 @@ def create_figure(candles, args, status):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Absorción estimada 3D con ticks y temporalidad fija de 5m"
+        description="Absorción estimada 3D desde el feed compartido de Bars 5m"
     )
     parser.add_argument("--symbol", default="BTCUSDT")
+    parser.add_argument("--source", default="binance")
+    parser.add_argument(
+        "--feed-url",
+        default=os.getenv("BAR_FEED_URL", DEFAULT_FEED_URL),
+        help="URL base del feed compartido (o variable BAR_FEED_URL)",
+    )
     parser.add_argument("--hours", type=float, default=24, help="historial visible")
     parser.add_argument(
         "--price-bins", type=int, default=80, help="franjas de precio automáticas"
@@ -486,7 +332,6 @@ def main():
     parser.add_argument("--max-points", type=int, default=12000)
     parser.add_argument("--refresh", type=int, default=15, help="refresco en segundos")
     parser.add_argument("--port", type=int, default=8051)
-    parser.add_argument("--db", help="SQLite compartida (por defecto ticks_<SYMBOL>.db)")
     args = parser.parse_args()
     if not 0 < args.hours <= 48:
         parser.error("--hours debe estar entre 0 y 48")
@@ -506,11 +351,12 @@ def main():
     args.symbol = args.symbol.upper()
     if not re.fullmatch(r"[A-Z0-9]{1,30}", args.symbol):
         parser.error("--symbol solo puede contener letras ASCII y números")
-    db_path = args.db or Path(__file__).resolve().parent / f"ticks_{args.symbol}.db"
-    collector = TickCollector(args.symbol, db_path)
-    threading.Thread(target=collector.run, daemon=True).start()
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", args.source):
+        parser.error("--source solo puede contener letras, números, guion y guion bajo")
 
+    session = requests.Session()
     app = Dash(__name__)
+    app.title = f"{args.symbol} · Absorción 3D"
     app.layout = html.Div(
         [
             dcc.Graph(id="absorption"),
@@ -522,10 +368,20 @@ def main():
     @app.callback(Output("absorption", "figure"), Input("clock", "n_intervals"))
     def update(_):
         try:
-            candles = load_candles(db_path, now_ms() - args.hours * HOUR_MS)
-            return create_figure(candles, args, collector.status())
-        except sqlite3.Error as exc:
-            return create_figure([], args, f"error SQLite: {str(exc)[:100]}")
+            candles, feed_status = load_bars(
+                session,
+                args.feed_url,
+                args.source,
+                args.symbol,
+                now_ms() - args.hours * HOUR_MS,
+            )
+            status = (
+                f"{args.source} · feed {TIMEFRAME} · {len(candles)} Bars · "
+                f"{feed_status}"
+            )
+            return create_figure(candles, args, status)
+        except (requests.RequestException, RuntimeError, ValueError) as exc:
+            return create_figure([], args, f"error feed compartido: {str(exc)[:100]}")
 
     app.run(port=args.port, debug=False)
 
