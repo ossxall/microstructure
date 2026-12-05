@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from hmm.hmm import (
+    _gauge_endpoint,
     ALPHA_SCALE_MIN,
     BAR_MS,
     N_SCALE,
@@ -196,7 +197,23 @@ class HMMTests(unittest.TestCase):
         self.assertGreater(calculate_hmm(buy_bars)[-1]["hist"], 0)
         self.assertLess(calculate_hmm(sell_bars)[-1]["hist"], 0)
 
-    def test_plotly_figure_serializes(self):
+    def test_gauge_maps_zero_horizontally_and_signs_to_opposite_sides(self):
+        zero_x, zero_y = _gauge_endpoint(0)
+        positive_x, positive_y = _gauge_endpoint(1)
+        negative_x, negative_y = _gauge_endpoint(-1)
+        maximum_x, maximum_y = _gauge_endpoint(3)
+        minimum_x, minimum_y = _gauge_endpoint(-3)
+
+        self.assertAlmostEqual(zero_x, 0.82)
+        self.assertAlmostEqual(zero_y, 0.0)
+        self.assertGreater(positive_y, 0)
+        self.assertLess(negative_y, 0)
+        self.assertAlmostEqual(maximum_x, 0.0)
+        self.assertAlmostEqual(maximum_y, 0.82)
+        self.assertAlmostEqual(minimum_x, 0.0)
+        self.assertAlmostEqual(minimum_y, -0.82)
+
+    def test_gauge_figure_serializes(self):
         bars = [
             normalized_bar(index * BAR_MS, 100.0 + index, delta=1.0)
             for index in range(10)

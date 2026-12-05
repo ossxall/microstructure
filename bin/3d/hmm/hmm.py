@@ -16,6 +16,7 @@ matplotlib.use("Agg")
 
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
+from matplotlib.patches import Circle
 import requests
 from dash import Dash, Input, Output, dcc, html
 
@@ -48,7 +49,7 @@ ALPHA_S = 2.0 / (N_SIGNAL + 1)
 ALPHA_SCALE_MIN = 2.0 / (N_SCALE + 1)
 COVERAGE_SIDE_UNKNOWN = 1 << 4
 
-POSITIVE = "#26a69a"
+POSITIVE = "#22c55e"
 NEGATIVE = "#ef5350"
 
 
@@ -440,65 +441,163 @@ def _utc(timestamp):
     return datetime.fromtimestamp(timestamp / 1000, timezone.utc)
 
 
-def create_figure(points, args):
-    """Renderiza únicamente el histograma H y su línea de señal S."""
-    figure, axis = plt.subplots(figsize=(14, 7), dpi=120)
-    figure.patch.set_facecolor("#111111")
-    axis.set_facecolor("#111111")
-    axis.set_title(f"{args.symbol} · HMM · {TIMEFRAME}", color="#f3f4f6", pad=14)
-    axis.set_ylabel("H / S", color="#d1d5db")
-    axis.set_xlabel("Hora UTC", color="#d1d5db")
-    axis.set_ylim(-Z_CAP, Z_CAP)
-    axis.tick_params(colors="#d1d5db")
-    axis.grid(True, color="#374151", linewidth=0.6, alpha=0.7)
-    for spine in axis.spines.values():
-        spine.set_color("#4b5563")
-    axis.axhline(0, color="#9ca3af", linewidth=0.8, alpha=0.8)
+def _gauge_endpoint(value, radius=0.82):
+    """Mapea H a una aguja circular: cero a la derecha, positivos arriba."""
+    normalized = max(-1.0, min(1.0, value / Z_CAP))
+    angle = math.pi * normalized / 2
+    return radius * math.cos(angle), radius * math.sin(angle)
 
-    if points:
-        point_times = [_utc(point["time"]) for point in points]
-        histogram = [point["hist"] for point in points]
-        bars = [
-            (timestamp, value)
-            for timestamp, value in zip(point_times, histogram)
-            if value is not None
-        ]
-        if bars:
-            axis.bar(
-                [item[0] for item in bars],
-                [item[1] for item in bars],
-                width=4.2 / (24 * 60),
-                color=[
-                    POSITIVE if value >= 0 else NEGATIVE
-                    for _, value in bars
-                ],
-                label="H · histograma",
-                align="center",
-            )
-        signal = [
-            point["signal"] if point["signal"] is not None else float("nan")
-            for point in points
-        ]
-        axis.plot(
-            point_times,
-            signal,
-            color="#fbbf24",
-            linewidth=1.8,
-            label="S · señal",
+
+def create_figure(points, args):
+    """Renderiza el dial actual y el historial temporal de H."""
+    figure = plt.figure(figsize=(9, 10), dpi=120)
+    figure.patch.set_facecolor("#111111")
+    grid = figure.add_gridspec(2, 1, height_ratios=(1.2, 0.8), hspace=0.3)
+    axis = figure.add_subplot(grid[0])
+    history_axis = figure.add_subplot(grid[1])
+    axis.set_facecolor("#111111")
+    history_axis.set_facecolor("#111111")
+    axis.set_aspect("equal")
+    axis.set_xlim(-1.38, 1.38)
+    axis.set_ylim(-1.48, 1.42)
+    axis.axis("off")
+
+    axis.text(
+        0,
+        1.34,
+        f"{args.symbol} · HMM · {TIMEFRAME}",
+        ha="center",
+        va="center",
+        color="#f3f4f6",
+        fontsize=16,
+        fontweight="bold",
+    )
+
+    # La escala recorre la mitad derecha del dial: H < 0 queda debajo del
+    # nivel cero horizontal y H > 0 queda arriba.
+    axis.add_patch(
+        Circle(
+            (0, 0),
+            0.94,
+            facecolor="#161b22",
+            edgecolor="#6b7280",
+            linewidth=2,
         )
-        axis.xaxis.set_major_formatter(
+    )
+    axis.plot([-0.9, 0.9], [0, 0], color="#4b5563", linewidth=1, zorder=2)
+
+    for value in range(-3, 4):
+        x, y = _gauge_endpoint(value, radius=0.94)
+        inner_x, inner_y = _gauge_endpoint(value, radius=0.85)
+        axis.plot(
+            [inner_x, x],
+            [inner_y, y],
+            color="#9ca3af" if value else "#f3f4f6",
+            linewidth=1.5 if value else 2.2,
+            zorder=3,
+        )
+        label_x, label_y = _gauge_endpoint(value, radius=1.12)
+        label = "0" if value == 0 else f"{value:+d}"
+        axis.text(
+            label_x,
+            label_y,
+            label,
+            ha="center",
+            va="center",
+            color="#d1d5db",
+            fontsize=10,
+        )
+
+    latest_value = next(
+        (
+            point["hist"]
+            for point in reversed(points)
+            if point.get("kind") == "BAR" and point.get("hist") is not None
+        ),
+        None,
+    )
+    if latest_value is not None and math.isfinite(latest_value):
+        needle_color = (
+            POSITIVE if latest_value > 0 else NEGATIVE if latest_value < 0 else "#d1d5db"
+        )
+        needle_x, needle_y = _gauge_endpoint(latest_value)
+        axis.annotate(
+            "",
+            xy=(needle_x, needle_y),
+            xytext=(0, 0),
+            arrowprops={
+                "arrowstyle": "-|>",
+                "color": needle_color,
+                "linewidth": 3,
+                "mutation_scale": 18,
+            },
+            zorder=4,
+        )
+        value_label = f"H = {latest_value:+.2f}"
+        value_color = needle_color
+    else:
+        value_label = "Esperando datos"
+        value_color = "#9ca3af"
+
+    axis.add_patch(
+        Circle((0, 0), 0.055, facecolor="#f3f4f6", edgecolor="none", zorder=5)
+    )
+    axis.text(
+        0,
+        -1.34,
+        value_label,
+        ha="center",
+        va="center",
+        color=value_color,
+        fontsize=17,
+        fontweight="bold",
+    )
+
+    history_axis.set_title(
+        "Historial de la aguja",
+        color="#f3f4f6",
+        fontsize=13,
+        pad=10,
+    )
+    history_axis.set_ylabel("H", color="#d1d5db")
+    history_axis.set_xlabel("Hora UTC", color="#d1d5db")
+    history_axis.set_ylim(-Z_CAP, Z_CAP)
+    history_axis.set_yticks(range(-3, 4))
+    history_axis.tick_params(colors="#d1d5db")
+    history_axis.grid(True, color="#374151", linewidth=0.6, alpha=0.7)
+    for spine in history_axis.spines.values():
+        spine.set_color("#4b5563")
+    history_axis.axhline(0, color="#9ca3af", linewidth=1, alpha=0.8)
+
+    history_points = [point for point in points if point.get("time") is not None]
+    if history_points:
+        history_times = [_utc(point["time"]) for point in history_points]
+        history_values = [
+            point["hist"] if point.get("hist") is not None else float("nan")
+            for point in history_points
+        ]
+        history_axis.plot(
+            history_times,
+            history_values,
+            color="#60a5fa",
+            linewidth=1.8,
+        )
+        history_axis.xaxis.set_major_formatter(
             mdates.DateFormatter("%m-%d %H:%M", tz=timezone.utc)
         )
-        axis.legend(
-            loc="upper left",
-            ncol=2,
-            facecolor="#1f2937",
-            edgecolor="#4b5563",
-            labelcolor="#f3f4f6",
+        history_axis.tick_params(axis="x", labelrotation=25)
+    else:
+        history_axis.text(
+            0.5,
+            0.5,
+            "Sin historial",
+            transform=history_axis.transAxes,
+            ha="center",
+            va="center",
+            color="#9ca3af",
         )
-        figure.autofmt_xdate()
 
-    figure.tight_layout()
+    figure.subplots_adjust(left=0.1, right=0.96, top=0.96, bottom=0.08)
     image = io.BytesIO()
     figure.savefig(
         image,
@@ -544,7 +643,7 @@ def main():
                 id="hmm-chart",
                 style={
                     "width": "100%",
-                    "maxWidth": "1600px",
+                    "maxWidth": "720px",
                     "height": "auto",
                     "display": "block",
                     "margin": "0 auto",

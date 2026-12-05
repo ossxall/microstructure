@@ -18,6 +18,11 @@ MODELS = (
     ("Precio barato 3D", DIRECTORY / "cheap" / "cheap.py", "cheap_port"),
     ("Momentum HMM", DIRECTORY / "hmm" / "hmm.py", "hmm_port"),
     ("Volume Profile 3D", DIRECTORY / "vp" / "volume_profile.py", "vp_port"),
+    (
+        "Footprint por niveles 3D",
+        DIRECTORY / "footprint" / "footprint_3d.py",
+        "footprint_port",
+    ),
 )
 
 
@@ -67,9 +72,16 @@ def main():
     parser.add_argument("--vp-port", type=int, default=8050)
     parser.add_argument("--cheap-port", type=int, default=8052)
     parser.add_argument("--hmm-port", type=int, default=8053)
+    parser.add_argument("--footprint-port", type=int, default=8054)
     args = parser.parse_args()
 
-    ports = [args.feed_port, args.vp_port, args.cheap_port, args.hmm_port]
+    ports = [
+        args.feed_port,
+        args.vp_port,
+        args.cheap_port,
+        args.hmm_port,
+        args.footprint_port,
+    ]
     if any(not 1 <= port <= 65535 for port in ports):
         parser.error("los puertos deben estar entre 1 y 65535")
     if len(set(ports)) != len(ports):
