@@ -242,6 +242,7 @@ class AbsorptionTests(unittest.TestCase):
         self.assertEqual(figure.data[0].type, "surface")
         self.assertTrue(figure.data[0].contours.z.show)
         self.assertEqual(len(figure.data[0].z), 1)
+        self.assertGreater(figure.layout.scene.camera.eye.y, 0)
         figure.to_json()
 
 

@@ -195,7 +195,7 @@ def create_figure(candles, args, status):
     fig = go.Figure()
     fig.update_layout(
         template="plotly_dark",
-        uirevision="absorption-5m",
+        uirevision="absorption-5m-current-price",
         height=850,
         margin=dict(l=0, r=0, t=65, b=0),
         legend=dict(x=0.01, y=0.99),
@@ -296,7 +296,9 @@ def create_figure(candles, args, status):
             yaxis_title="Hora (UTC)",
             zaxis_title="Intensidad firmada de absorción",
             aspectratio=dict(x=1.0, y=1.6, z=0.9),
-            camera=dict(eye=dict(x=1.8, y=-1.4, z=0.8)),
+            # La cámara mira desde la Bar más reciente para dejar el cierre
+            # actual en primer plano, en vez de ocultarlo detrás del historial.
+            camera=dict(eye=dict(x=1.6, y=2.2, z=0.9)),
         ),
     )
     return fig
@@ -355,18 +357,34 @@ def main():
         parser.error("--source solo puede contener letras, números, guion y guion bajo")
 
     session = requests.Session()
-    app = Dash(__name__)
+    app = Dash(
+        __name__,
+        assets_folder=str(Path(__file__).resolve().parent / "assets"),
+    )
     app.title = f"{args.symbol} · Absorción 3D"
     app.layout = html.Div(
         [
+            html.Div(
+                [
+                    html.Span(className="live-dot"),
+                    html.Span("LIVE", id="live-label"),
+                ],
+                id="live-status",
+                className="live-status live-pulse-a",
+            ),
             dcc.Graph(id="absorption"),
             dcc.Interval(id="clock", interval=args.refresh * 1000),
         ],
         style={"backgroundColor": "#111", "minHeight": "100vh"},
     )
 
-    @app.callback(Output("absorption", "figure"), Input("clock", "n_intervals"))
-    def update(_):
+    @app.callback(
+        Output("absorption", "figure"),
+        Output("live-status", "className"),
+        Output("live-label", "children"),
+        Input("clock", "n_intervals"),
+    )
+    def update(n_intervals):
         try:
             candles, feed_status = load_bars(
                 session,
@@ -379,9 +397,18 @@ def main():
                 f"{args.source} · feed {TIMEFRAME} · {len(candles)} Bars · "
                 f"{feed_status}"
             )
-            return create_figure(candles, args, status)
+            pulse_class = "live-pulse-a" if n_intervals % 2 else "live-pulse-b"
+            return (
+                create_figure(candles, args, status),
+                f"live-status {pulse_class}",
+                "LIVE",
+            )
         except (requests.RequestException, RuntimeError, ValueError) as exc:
-            return create_figure([], args, f"error feed compartido: {str(exc)[:100]}")
+            return (
+                create_figure([], args, f"error feed compartido: {str(exc)[:100]}"),
+                "live-status live-error",
+                "ERROR",
+            )
 
     app.run(port=args.port, debug=False)
 
